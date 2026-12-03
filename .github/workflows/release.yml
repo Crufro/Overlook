@@ -31,10 +31,10 @@ jobs:
           npm run build
 
       - name: Run Rust Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build Native Windows Release Binary
-        run: cargo build --release -p overlook-desktop
+        run: cargo build --release --locked -p overlook-desktop
 
       - name: Package Release Zip
         shell: pwsh

@@ -19,6 +19,18 @@ fn all_vendor_presets_produce_valid_rtsp_urls() {
 
 #[test]
 fn synthetic_h264_and_h265_fmp4_direct_to_disk_smoke_test() {
+    let has_ffmpeg = Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !has_ffmpeg {
+        println!("SKIP: ffmpeg not in PATH");
+        return;
+    }
+
     let dir = std::env::temp_dir().join(format!("overlook_vendor_smoke_{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let db = Database::open(&dir.join("overlook.db")).unwrap();
