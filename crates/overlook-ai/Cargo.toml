@@ -1,0 +1,8 @@
+[package]
+name = "overlook-ai"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+overlook-core = { path = "../overlook-core" }

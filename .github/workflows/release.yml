@@ -1,0 +1,54 @@
+name: Release Windows Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Optional Web UI
+        working-directory: apps/ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Rust Tests
+        run: cargo test --workspace
+
+      - name: Build Native Windows Release Binary
+        run: cargo build --release -p overlook-desktop
+
+      - name: Package Release Zip
+        shell: pwsh
+        run: |
+          $stage = "release-stage"
+          New-Item -ItemType Directory -Force -Path "$stage\apps\ui" | Out-Null
+          Copy-Item "target\release\overlook-desktop.exe" "$stage\Overlook.exe"
+          Copy-Item -Recurse "apps\ui\dist" "$stage\apps\ui\dist"
+          Copy-Item "README.md" "$stage\README.md"
+          Compress-Archive -Path "$stage\*" -DestinationPath "Overlook-windows-x64.zip" -Force
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Overlook-windows-x64.zip
+          generate_release_notes: true

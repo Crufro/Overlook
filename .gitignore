@@ -1,0 +1,68 @@
+# ==============================================================================
+# Overlook — Strict Privacy, AI-Cache & Build Artifact .gitignore
+# ==============================================================================
+
+# --- STRICT: Claude & AI Assistant / Local Agent Caches & Instructions ---
+.claude/
+.claude*/
+**/.claude/
+CLAUDE.md
+CLAUDE.local.md
+**/CLAUDE*.md
+*claude*
+.mcp.json
+.gemini/
+.cursor/
+.codex/
+.windsurf/
+.aider*
+
+# --- STRICT: Personal Data, Credentials, Configs, Recordings & Databases ---
+data/
+recordings/
+alerts/
+snapshots/
+clips/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.reg
+overlook.toml
+config.toml
+config.local.toml
+*.local.toml
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.pfx
+*.p12
+*.log
+*.tmp
+*.bak
+
+# --- Rust Build Artifacts ---
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# --- Node / Optional Web UI Build Artifacts ---
+node_modules/
+**/node_modules/
+apps/ui/dist/
+apps/ui/.svelte-kit/
+.vite/
+npm-debug.log*
+
+# --- OS & IDE Caches ---
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
