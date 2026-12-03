@@ -416,22 +416,34 @@ async fn run_test_feed_session(
         .main_rtsp_url
         .strip_prefix("test://")
         .unwrap_or("testsrc2");
-    let lavfi_src = match pattern {
-        "bars" | "driveway" => "smptebars=size=640x360:rate=15",
-        "rgb" | "backyard" => "testsrc=size=640x360:rate=15",
-        _ => "testsrc2=size=640x360:rate=15",
+
+    let mut cmd = Command::new(overlook_core::resolve_ffmpeg_bin());
+    cmd.args(["-hide_banner", "-loglevel", "error", "-re"]);
+
+    let (feed_w, feed_h) = if let Some(img_path) = pattern.strip_prefix("image:") {
+        cmd.args([
+            "-loop",
+            "1",
+            "-framerate",
+            "15",
+            "-i",
+            img_path,
+            "-vf",
+            "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
+        ]);
+        (1280u32, 720u32)
+    } else {
+        let lavfi_src = match pattern {
+            "bars" | "driveway" => "smptebars=size=640x360:rate=15",
+            "rgb" | "backyard" => "testsrc=size=640x360:rate=15",
+            _ => "testsrc2=size=640x360:rate=15",
+        };
+        cmd.args(["-f", "lavfi", "-i", lavfi_src]);
+        (640u32, 360u32)
     };
 
-    let mut child = Command::new(overlook_core::resolve_ffmpeg_bin())
+    let mut child = cmd
         .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-re",
-            "-f",
-            "lavfi",
-            "-i",
-            lavfi_src,
             "-c:v",
             "libx264",
             "-preset",
@@ -457,8 +469,8 @@ async fn run_test_feed_session(
         let mut t = telemetry.write().await;
         t.status = CameraStatus::Online;
         t.codec = "h264".to_string();
-        t.width = 640;
-        t.height = 360;
+        t.width = feed_w;
+        t.height = feed_h;
         t.last_error = None;
         t.auth_failed = false;
     }
@@ -488,8 +500,8 @@ async fn run_test_feed_session(
             received_at: Utc::now(),
             data: Bytes::copy_from_slice(slice),
             extradata: None,
-            width: 640,
-            height: 360,
+            width: feed_w,
+            height: feed_h,
         };
         let _ = tx.send(pkt);
 
