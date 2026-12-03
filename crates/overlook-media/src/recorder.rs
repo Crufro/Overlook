@@ -124,7 +124,7 @@ impl ActiveSegment {
             _ => "h264",
         };
 
-        let mut child = Command::new("ffmpeg")
+        let mut child = Command::new(overlook_core::resolve_ffmpeg_bin())
             .args([
                 "-hide_banner",
                 "-loglevel",

@@ -72,7 +72,7 @@ impl OverlookEngine {
         let manual_recorders = Arc::new(Mutex::new(HashMap::new()));
         let armed = Arc::new(AtomicBool::new(true));
         let scan_state = Arc::new(Mutex::new(ScanState::default()));
-        let ffmpeg_available = std::process::Command::new("ffmpeg")
+        let ffmpeg_available = std::process::Command::new(overlook_core::resolve_ffmpeg_bin())
             .arg("-version")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

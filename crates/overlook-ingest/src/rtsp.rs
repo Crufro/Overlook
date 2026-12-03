@@ -422,7 +422,7 @@ async fn run_test_feed_session(
         _ => "testsrc2=size=640x360:rate=15",
     };
 
-    let mut child = Command::new("ffmpeg")
+    let mut child = Command::new(overlook_core::resolve_ffmpeg_bin())
         .args([
             "-hide_banner",
             "-loglevel",

@@ -2444,7 +2444,7 @@ impl OverlookApp {
                     egui::ComboBox::from_id_salt("hw_dec")
                         .selected_text(&self.config.ai.hw_decode)
                         .show_ui(ui, |ui| {
-                            for b in ["d3d11va", "nvdec", "qsv", "vaapi", "none"] {
+                            for b in ["videotoolbox", "d3d11va", "nvdec", "qsv", "vaapi", "none"] {
                                 if ui
                                     .selectable_value(&mut self.config.ai.hw_decode, b.into(), b)
                                     .clicked()
@@ -2458,7 +2458,7 @@ impl OverlookApp {
                     egui::ComboBox::from_id_salt("ai_acc")
                         .selected_text(&self.config.ai.accelerator)
                         .show_ui(ui, |ui| {
-                            for a in ["directml", "cuda", "openvino", "cpu"] {
+                            for a in ["coreml", "directml", "cuda", "openvino", "cpu"] {
                                 if ui
                                     .selectable_value(&mut self.config.ai.accelerator, a.into(), a)
                                     .clicked()
@@ -3169,6 +3169,30 @@ fn open_path_in_os(path: &str) {
             .args(["/C", "start", "", path])
             .spawn();
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+fn default_config_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        // When launched from a read-only macOS .app bundle, store config in ~/Library/Application Support/Overlook
+        if let Ok(exe) = std::env::current_exe() {
+            if exe.to_string_lossy().contains(".app/Contents/MacOS") {
+                if let Ok(home) = std::env::var("HOME") {
+                    return PathBuf::from(home)
+                        .join("Library/Application Support/Overlook/overlook.toml");
+                }
+            }
+        }
+    }
+    PathBuf::from("data/overlook.toml")
 }
 
 fn configure_theme(ctx: &egui::Context) {
@@ -3207,7 +3231,7 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    let engine = OverlookEngine::start(PathBuf::from("data/overlook.toml"))
+    let engine = OverlookEngine::start(default_config_path())
         .expect("failed to start Overlook NVR engine");
 
     let native_options = eframe::NativeOptions {

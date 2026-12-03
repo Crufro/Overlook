@@ -52,7 +52,7 @@ impl HwPreviewDecoder {
                     _ => "h264",
                 };
 
-                let mut cmd = Command::new("ffmpeg");
+                let mut cmd = Command::new(overlook_core::resolve_ffmpeg_bin());
                 cmd.args(["-hide_banner", "-loglevel", "error"]);
                 if hw_decode != "none" && !hw_decode.is_empty() {
                     cmd.args(["-hwaccel", &hw_decode]);

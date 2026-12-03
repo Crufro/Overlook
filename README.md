@@ -1,11 +1,12 @@
 # Overlook
 
-Fast, native Rust security camera NVR for Windows — built for low CPU/disk usage, instant setup, and a clean desktop UI.
+Fast, native Rust security camera NVR for **Windows (x64)** and **macOS Apple Silicon (M1/M2/M3/M4)** — built for low CPU/disk usage, instant setup, and a clean GPU-accelerated desktop UI.
 
 ![Overlook Live Adaptive Masonry View](docs/screenshots/live-masonry.png)
 
 ## Features
-- **Pure Native Rust GPU UI** (`egui` + `wgpu`) — no browser wrapper, instant startup, adaptive masonry camera wall, never-squashed video
+- **Pure Native Rust GPU UI** (`egui` + `wgpu` via Vulkan/DX12 on Windows & **Apple Metal** on macOS) — no browser wrapper, instant startup, adaptive masonry camera wall, never-squashed video
+- **Hardware-Accelerated Media** — `D3D11VA` / `NVDEC` / `QSV` on Windows and **Apple VideoToolbox** on Apple Silicon Mac mini / MacBook / Mac Studio
 - **Auto-Scan & Easy Setup** — hybrid ONVIF + LAN RTSP discovery with vendor presets (Reolink, Hikvision, Dahua/Amcrest, Axis, Tapo, Uniview, UniFi, Generic ONVIF)
 - **Disk-Friendly Direct-to-Disk Recording** — zero-transcode `fMP4`, configurable Hot/Cold directories, quotas, max-age pruning, and manual `REC` with auto-splitting
 - **Motion, Zones & Scrubbing Timeline** — adjustable sensitivity, debounce, DVR pre/post padding, polygon zones & privacy masks, JPEG event thumbnails, and Blue Iris–style timeline scrubbing
@@ -13,16 +14,23 @@ Fast, native Rust security camera NVR for Windows — built for low CPU/disk usa
 - **Optional Web UI & Integrations** — toggleable embedded web frontend (with PIN support) plus SMTP Email, Webhooks, Discord, Slack, Telegram, Pushover, ntfy, Gotify, and MQTT
 
 ## Quick Start
-1. Download the latest `Overlook-windows-x64.zip` from **Releases** (requires `ffmpeg` in PATH for preview decode & `fMP4` muxing).
-2. Extract and run `overlook-desktop.exe`.
+
+### Windows (x64)
+1. Install `ffmpeg` (`winget install Gyan.FFmpeg`).
+2. Download `Overlook-windows-x64.zip` from **Releases**, extract, and run `Overlook.exe`.
 3. Click **Scan** to find cameras on your network (or **+ Camera** and enter an IP / RTSP URL).
 
+### macOS Apple Silicon (M1 / M2 / M3 / M4)
+1. Install `ffmpeg` via Homebrew (`brew install ffmpeg` — auto-detected at `/opt/homebrew/bin/ffmpeg`).
+2. Download `Overlook-macos-arm64.zip` from **Releases**, unzip, and drag `Overlook.app` to Applications.
+3. Click **Scan** to find cameras on your network (or **+ Camera**). Config & recordings default to `~/Library/Application Support/Overlook` when launched as an `.app`.
+
 ## Build from Source
-```powershell
+```bash
 # Optional Web UI bundle
 cd apps/ui && npm install && npm run build && cd ../..
 
-# Run native desktop app
+# Run native desktop app (Windows / macOS / Linux)
 cargo run --release -p overlook-desktop
 ```
 

@@ -255,15 +255,55 @@ pub struct AiConfig {
     pub max_fps: f32,
 }
 
+/// Resolves the `ffmpeg` binary path, checking Apple Silicon Homebrew (`/opt/homebrew/bin/ffmpeg`)
+/// and Intel Homebrew (`/usr/local/bin/ffmpeg`) so macOS `.app` launches from Finder work out of the box.
+pub fn resolve_ffmpeg_bin() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+            if std::path::Path::new(candidate).exists() {
+                return candidate.to_string();
+            }
+        }
+    }
+    "ffmpeg".to_string()
+}
+
 fn default_hw_decode() -> String {
-    "d3d11va".to_string()
+    #[cfg(target_os = "macos")]
+    {
+        "videotoolbox".to_string()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "d3d11va".to_string()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "vaapi".to_string()
+    }
+}
+
+fn default_ai_accelerator() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "coreml".to_string()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "directml".to_string()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "cpu".to_string()
+    }
 }
 
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            accelerator: "directml".to_string(),
+            accelerator: default_ai_accelerator(),
             hw_decode: default_hw_decode(),
             model_path: None,
             min_confidence: 0.45,
