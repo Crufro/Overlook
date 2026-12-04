@@ -115,6 +115,11 @@ struct OverlookApp {
 
     // Transient status toast
     banner: Option<(String, Color32, Instant)>,
+
+    // Optional automated screenshot capture (`OVERLOOK_SCREENSHOT_PATH`)
+    screenshot_path: Option<PathBuf>,
+    started_at: Instant,
+    screenshot_requested: bool,
 }
 
 impl OverlookApp {
@@ -165,6 +170,9 @@ impl OverlookApp {
             new_pin_draft: String::new(),
             confirm_pin_draft: String::new(),
             banner: None,
+            screenshot_path: std::env::var_os("OVERLOOK_SCREENSHOT_PATH").map(PathBuf::from),
+            started_at: Instant::now(),
+            screenshot_requested: false,
         };
         app.refresh_db_views();
         app
@@ -491,6 +499,44 @@ impl eframe::App for OverlookApp {
         if let Some((_, _, ts)) = &self.banner {
             if ts.elapsed() > Duration::from_secs(4) {
                 self.banner = None;
+            }
+        }
+
+        // Automated GPU screenshot capture when OVERLOOK_SCREENSHOT_PATH is set
+        if let Some(target_path) = self.screenshot_path.clone() {
+            let mut captured = None;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Screenshot { image, .. } = ev {
+                        captured = Some(image.clone());
+                    }
+                }
+            });
+            if let Some(img) = captured {
+                let w = img.size[0] as u32;
+                let h = img.size[1] as u32;
+                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                for px in &img.pixels {
+                    rgba.extend_from_slice(&px.to_array());
+                }
+                if let Some(parent) = target_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = image::save_buffer(
+                    &target_path,
+                    &rgba,
+                    w,
+                    h,
+                    image::ColorType::Rgba8,
+                );
+                self.screenshot_path = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if !self.screenshot_requested
+                && self.started_at.elapsed() >= Duration::from_secs(4)
+                && self.textures.len() >= self.config.cameras.iter().filter(|c| c.enabled).count()
+            {
+                self.screenshot_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             }
         }
 
