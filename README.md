@@ -1,6 +1,6 @@
 # Overlook
 
-Fast, native Rust security camera NVR for **Windows (x64)** and **macOS Apple Silicon (M1/M2/M3/M4)** — built for low CPU/disk usage, instant setup, and a focused dark-greyscale GPU desktop UI.
+Fast, native Rust security camera NVR for **Windows (x64)** and **macOS (Apple Silicon)** — built for low CPU/disk usage, instant setup, and a focused dark-greyscale GPU desktop UI.
 
 ![Overlook Live Adaptive Masonry View](docs/screenshots/live-masonry.png)
 
@@ -21,7 +21,7 @@ Fast, native Rust security camera NVR for **Windows (x64)** and **macOS Apple Si
 2. Download `Overlook-windows-x64.zip` from **Releases**, extract, and run `Overlook.exe`.
 3. Click **Scan** to find cameras on your network (or **+ Camera** and enter an IP / RTSP URL).
 
-### macOS Apple Silicon (M1 / M2 / M3 / M4)
+### macOS (Apple Silicon)
 1. Install `ffmpeg` via Homebrew (`brew install ffmpeg` — auto-detected at `/opt/homebrew/bin/ffmpeg`).
 2. Download `Overlook-macos-arm64.zip` from **Releases**, unzip, and drag `Overlook.app` to Applications.
 3. Click **Scan** to find cameras on your network (or **+ Camera**). Config & recordings default to `~/Library/Application Support/Overlook` when launched as an `.app`.
