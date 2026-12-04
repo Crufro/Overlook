@@ -87,6 +87,17 @@ jobs:
           cp "target/aarch64-apple-darwin/release/overlook-desktop" "$APP/Contents/MacOS/Overlook"
           chmod +x "$APP/Contents/MacOS/Overlook"
           cp -R "apps/ui/dist" "$APP/Contents/Resources/apps/ui/dist"
+          # Generate native macOS AppIcon.icns from assets/icon.png
+          mkdir -p Overlook.iconset
+          sips -z 16 16     assets/icon.png --out Overlook.iconset/icon_16x16.png
+          sips -z 32 32     assets/icon.png --out Overlook.iconset/icon_16x16@2x.png
+          sips -z 32 32     assets/icon.png --out Overlook.iconset/icon_32x32.png
+          sips -z 64 64     assets/icon.png --out Overlook.iconset/icon_32x32@2x.png
+          sips -z 128 128   assets/icon.png --out Overlook.iconset/icon_128x128.png
+          sips -z 256 256   assets/icon.png --out Overlook.iconset/icon_128x128@2x.png
+          sips -z 256 256   assets/icon.png --out Overlook.iconset/icon_256x256.png
+          iconutil -c icns Overlook.iconset -o "$APP/Contents/Resources/AppIcon.icns"
+          rm -rf Overlook.iconset
           cat > "$APP/Contents/Info.plist" << 'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -98,6 +109,8 @@ jobs:
             <string>Overlook</string>
             <key>CFBundleIdentifier</key>
             <string>app.overlook.nvr</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
             <key>CFBundleVersion</key>
             <string>0.1.0</string>
             <key>CFBundleShortVersionString</key>

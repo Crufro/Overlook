@@ -2,6 +2,8 @@ use chrono::{DateTime, Duration, Local, Utc};
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2};
 use overlook_core::{DetectionEvent, RecordingSegment};
 
+use crate::ui_kit::{btn_action, btn_segment, btn_toggle, STATUS_OK};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineZoom {
     OneHour,
@@ -78,22 +80,7 @@ pub fn draw_timeline(
             TimelineZoom::OneDay,
             TimelineZoom::SevenDays,
         ] {
-            let selected = *zoom == z;
-            let btn = egui::Button::new(
-                RichText::new(z.label()).size(11.0).color(if selected {
-                    Color32::from_rgb(244, 244, 245)
-                } else {
-                    Color32::from_rgb(161, 161, 170)
-                }),
-            )
-            .fill(if selected {
-                Color32::from_rgb(39, 39, 48)
-            } else {
-                Color32::TRANSPARENT
-            })
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(4));
-            if ui.add(btn).clicked() {
+            if btn_segment(ui, z.label(), *zoom == z).clicked() {
                 *zoom = z;
             }
         }
@@ -101,7 +88,7 @@ pub fn draw_timeline(
         ui.separator();
 
         // Prev / Next event scrubbing buttons
-        if ui.small_button("< Prev Event").clicked() {
+        if btn_action(ui, "< Prev Event", None).clicked() {
             if let Some(prev) = events
                 .iter()
                 .filter(|e| e.timestamp < *playhead - Duration::seconds(1))
@@ -111,7 +98,7 @@ pub fn draw_timeline(
                 result.selected_event = Some(prev.clone());
             }
         }
-        if ui.small_button("Next Event >").clicked() {
+        if btn_action(ui, "Next Event >", None).clicked() {
             if let Some(next) = events
                 .iter()
                 .filter(|e| e.timestamp > *playhead + Duration::seconds(1))
@@ -145,19 +132,8 @@ pub fn draw_timeline(
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let live_btn = egui::Button::new(
-                RichText::new("LIVE")
-                    .size(10.5)
-                    .strong()
-                    .color(Color32::from_rgb(52, 211, 153)),
-            )
-            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 28))
-            .stroke(Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(16, 185, 129, 85),
-            ))
-            .corner_radius(CornerRadius::same(4));
-            if ui.add(live_btn).clicked() {
+            let is_live = (Utc::now() - *playhead).num_seconds().abs() <= 5;
+            if btn_toggle(ui, "LIVE", is_live, Some(STATUS_OK), None).clicked() {
                 *playhead = Utc::now();
             }
 
@@ -177,12 +153,12 @@ pub fn draw_timeline(
     let (rect, response): (Rect, Response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
 
-    // Track surface
-    painter.rect_filled(rect, 6.0, Color32::from_rgb(16, 16, 21));
+    // Track surface (Neutral dark greyscale)
+    painter.rect_filled(rect, 6.0, Color32::from_rgb(15, 15, 18));
     painter.rect_stroke(
         rect,
         6.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 46)),
+        Stroke::new(1.0_f32, Color32::from_rgb(41, 41, 47)),
         egui::StrokeKind::Inside,
     );
 

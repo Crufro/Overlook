@@ -2,6 +2,7 @@
 
 mod engine;
 mod timeline;
+mod ui_kit;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -15,29 +16,17 @@ use egui::{
 };
 use overlook_core::{
     CameraCapabilities, CameraConfig, CameraStatus, CameraTelemetry, DetectionEvent,
-    DetectionZone, EventFilter, MotionSettings, OverlookConfig, Point2D, ProviderConfig,
-    PtzPreset, RecordingMode, RecordingSegment, SegmentFilter,
+    DetectionZone, EventFilter, LayoutMode, MotionSettings, OverlookConfig, Point2D,
+    ProviderConfig, PtzPreset, RecordingMode, RecordingSegment, SegmentFilter,
 };
 use overlook_ingest::{normalize_rtsp_input, preset_for_vendor, PtzCommand, VENDOR_PRESETS};
 use tracing_subscriber::EnvFilter;
 
 use crate::engine::OverlookEngine;
 use crate::timeline::{draw_timeline, TimelineZoom};
+use crate::ui_kit::*;
 
-// Refined Zinc + Emerald utility palette
-const BG_CANVAS: Color32 = Color32::from_rgb(9, 9, 11);
-const BG_PANEL: Color32 = Color32::from_rgb(15, 15, 19);
-const BG_CARD: Color32 = Color32::from_rgb(22, 22, 28);
-const BG_INPUT: Color32 = Color32::from_rgb(13, 13, 18);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(42, 42, 52);
-const BORDER_INPUT: Color32 = Color32::from_rgb(60, 60, 74);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 244, 245);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(161, 161, 170);
-const TEXT_MUTED: Color32 = Color32::from_rgb(113, 113, 122);
-const ACCENT: Color32 = Color32::from_rgb(16, 185, 129);
-const ACCENT_BRIGHT: Color32 = Color32::from_rgb(52, 211, 153);
-const WARN_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
-const ERR_ROSE: Color32 = Color32::from_rgb(244, 63, 94);
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MainTab {
@@ -88,17 +77,21 @@ struct OverlookApp {
     draft_zone_is_mask: bool,
 
     // Live GPU textures, event thumbnail cache & telemetry
+    brand_icon: Option<TextureHandle>,
     textures: HashMap<String, (u64, TextureHandle)>,
     thumb_cache: HashMap<String, TextureHandle>,
     telemetry: HashMap<String, CameraTelemetry>,
     recording_ids: HashSet<String>,
     last_poll: Instant,
 
-    // Discovery drawer & minimalist PTZ HUD state
+    // Discovery drawer, minimalist PTZ HUD & fluid drag-and-drop layout state
     show_discovery_panel: bool,
+    show_layout_popover: bool,
     show_ptz_hud: bool,
     ptz_active_cam: Option<String>,
     light_states: HashMap<String, bool>,
+    dragging_cam_idx: Option<usize>,
+    drop_target_idx: Option<usize>,
 
     // Timeline & Event Search
     timeline_zoom: TimelineZoom,
@@ -106,6 +99,7 @@ struct OverlookApp {
     segments: Vec<RecordingSegment>,
     events: Vec<DetectionEvent>,
     selected_segments: HashSet<uuid::Uuid>,
+    confirm_bulk_delete: bool,
     filter_camera: String,
     filter_label: String,
     filter_hours: i64,
@@ -141,20 +135,25 @@ impl OverlookApp {
             zone_edit_mode: false,
             draft_zone_points: Vec::new(),
             draft_zone_is_mask: false,
+            brand_icon: None,
             textures: HashMap::new(),
             thumb_cache: HashMap::new(),
             telemetry: HashMap::new(),
             recording_ids: HashSet::new(),
             last_poll: Instant::now() - Duration::from_secs(10),
             show_discovery_panel: false,
+            show_layout_popover: false,
             show_ptz_hud: false,
             ptz_active_cam: None,
             light_states: HashMap::new(),
+            dragging_cam_idx: None,
+            drop_target_idx: None,
             timeline_zoom: TimelineZoom::SixHours,
             playhead: Utc::now(),
             segments: Vec::new(),
             events: Vec::new(),
             selected_segments: HashSet::new(),
+            confirm_bulk_delete: false,
             filter_camera: "all".to_string(),
             filter_label: "all".to_string(),
             filter_hours: 24,
@@ -495,24 +494,45 @@ impl eframe::App for OverlookApp {
             }
         }
 
-        // Concise, deliberate Top Header
-        egui::TopBottomPanel::top("header")
-            .exact_height(52.0)
+        // Integrated custom window header (replaces OS titlebar on Windows: drag, double-click max, min/max/close)
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let header_resp = egui::TopBottomPanel::top("header")
+            .exact_height(46.0)
             .frame(
                 Frame::new()
                     .fill(BG_PANEL)
-                    .inner_margin(Margin::symmetric(16, 0))
+                    .inner_margin(Margin {
+                        left: 14,
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
+                    })
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                let bar_rect = ui.max_rect();
 
-                    draw_brand_mark(ui);
+                // Register background drag/double-click BEFORE widgets so buttons sit on top and stay 100% clickable
+                #[cfg(windows)]
+                {
+                    let drag_id = ui.id().with("titlebar_drag");
+                    let drag_resp = ui.interact(bar_rect, drag_id, Sense::click_and_drag());
+                    if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if drag_resp.double_clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                    }
+                }
+
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    draw_brand_mark(ui, &mut self.brand_icon);
                     ui.label(
                         RichText::new("Overlook")
                             .strong()
-                            .size(15.0)
+                            .size(14.0)
                             .color(TEXT_PRIMARY),
                     );
                     ui.add_space(6.0);
@@ -522,20 +542,7 @@ impl eframe::App for OverlookApp {
                         (MainTab::Events, "Events"),
                         (MainTab::Settings, "Settings"),
                     ] {
-                        let active = self.active_tab == tab;
-                        let btn = egui::Button::new(
-                            RichText::new(label)
-                                .size(13.0)
-                                .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
-                        )
-                        .fill(if active { BG_CARD } else { Color32::TRANSPARENT })
-                        .stroke(if active {
-                            Stroke::new(1.0_f32, BORDER_SUBTLE)
-                        } else {
-                            Stroke::NONE
-                        })
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add(btn).clicked() {
+                        if btn_segment(ui, label, self.active_tab == tab).clicked() {
                             self.active_tab = tab;
                             if matches!(tab, MainTab::Live | MainTab::Events) {
                                 self.refresh_db_views();
@@ -545,37 +552,55 @@ impl eframe::App for OverlookApp {
 
                     if let Some((msg, color, _)) = &self.banner {
                         ui.add_space(8.0);
-                        ui.label(RichText::new(msg).size(12.0).color(*color));
+                        ui.label(RichText::new(msg).size(11.5).color(*color));
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        // Integrated native Windows caption controls (Close / Max / Min) flush to top-right
+                        #[cfg(windows)]
+                        {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            if draw_win_close_btn(ui) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            if draw_win_maximize_btn(ui, is_maximized) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                            }
+                            if draw_win_minimize_btn(ui) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            ui.add_space(12.0);
+                        }
+
+                        ui.spacing_mut().item_spacing.x = 7.0;
 
                         if self.active_tab == MainTab::Live {
-                            let add_btn = egui::Button::new(
-                                RichText::new("+ Camera")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(BG_CANVAS),
-                            )
-                            .fill(ACCENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(6));
-                            if ui.add(add_btn).clicked() {
+                            if btn_primary(ui, "+ Camera", None).clicked() {
                                 self.open_new_camera();
                             }
 
-                            if ui.button("Scan").clicked() {
+                            if btn_action(ui, "Scan", None).clicked() {
                                 self.editing_cam = None;
+                                self.show_layout_popover = false;
                                 self.show_discovery_panel = true;
                                 self.engine.start_network_scan();
+                            }
+
+                            if btn_toggle(ui, "Layout", self.show_layout_popover, None, None).clicked() {
+                                self.show_layout_popover = !self.show_layout_popover;
                             }
                         }
 
                         // Profile selector
                         egui::ComboBox::from_id_salt("profile_select")
                             .selected_text(&self.config.active_profile)
-                            .width(84.0)
+                            .width(80.0)
                             .show_ui(ui, |ui| {
                                 let names: Vec<String> =
                                     self.config.profiles.iter().map(|p| p.name.clone()).collect();
@@ -593,29 +618,17 @@ impl eframe::App for OverlookApp {
                                 }
                             });
 
-                        // Global Armed / Disarmed Shield (Blue Iris traffic light equivalent)
+                        // Global Armed / Disarmed Shield (semantic toggle)
                         let armed = self.engine.is_armed();
-                        let shield_btn = egui::Button::new(
-                            RichText::new(if armed { "Armed" } else { "Disarmed" })
-                                .size(11.5)
-                                .strong()
-                                .color(if armed { ACCENT_BRIGHT } else { WARN_AMBER }),
+                        if btn_toggle(
+                            ui,
+                            if armed { "Armed" } else { "Disarmed" },
+                            true,
+                            Some(if armed { STATUS_OK } else { WARN_AMBER }),
+                            None,
                         )
-                        .fill(if armed {
-                            Color32::from_rgba_unmultiplied(16, 185, 129, 22)
-                        } else {
-                            Color32::from_rgba_unmultiplied(245, 158, 11, 24)
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if armed {
-                                Color32::from_rgba_unmultiplied(16, 185, 129, 70)
-                            } else {
-                                Color32::from_rgba_unmultiplied(245, 158, 11, 90)
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add(shield_btn).clicked() {
+                        .clicked()
+                        {
                             let now_armed = self.engine.toggle_armed();
                             self.set_banner(
                                 if now_armed {
@@ -623,32 +636,28 @@ impl eframe::App for OverlookApp {
                                 } else {
                                     "Alerts & motion paused"
                                 },
-                                if now_armed { ACCENT_BRIGHT } else { WARN_AMBER },
+                                if now_armed { STATUS_OK } else { WARN_AMBER },
                             );
                         }
 
-                        // Optional Web UI launch button (only when enabled)
-                        if self.config.server.web_ui_enabled {
+                        // Optional Web UI launch button (external launch action)
+                        if self.config.server.web_ui_enabled && btn_launch(ui, "Web UI").clicked() {
                             let web_url = format!(
                                 "http://{}:{}",
                                 self.config.server.bind_addr, self.config.server.port
                             );
-                            let web_btn = egui::Button::new(
-                                RichText::new("Web UI").size(12.0).color(ACCENT_BRIGHT),
-                            )
-                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 22))
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(16, 185, 129, 75),
-                            ))
-                            .corner_radius(CornerRadius::same(6));
-                            if ui.add(web_btn).clicked() {
-                                open_path_in_os(&web_url);
-                            }
+                            open_path_in_os(&web_url);
                         }
                     });
                 });
             });
+        let _ = header_resp;
+
+        // Smooth edge-resize handles for borderless Windows window
+        #[cfg(windows)]
+        if !is_maximized {
+            handle_borderless_resize(ctx);
+        }
 
         // Generous, never-clipped Blue Iris-style Bottom Timeline
         if matches!(self.active_tab, MainTab::Live | MainTab::Events) {
@@ -712,6 +721,11 @@ impl eframe::App for OverlookApp {
                 MainTab::Settings => self.draw_settings_view(ui),
             });
 
+        // Streamlined floating Layout Configurator popover (only when toggled on Live tab)
+        if self.active_tab == MainTab::Live && self.show_layout_popover {
+            self.draw_layout_popover(ctx);
+        }
+
         // Optional PIN verification modal for protected actions (unlock / bulk delete)
         if self.pending_protected.is_some() {
             self.draw_pin_modal(ctx);
@@ -744,19 +758,11 @@ impl OverlookApp {
                     ui.horizontal(|ui| {
                         let group_w = 244.0;
                         ui.add_space(((ui.available_width() - group_w) * 0.5).max(0.0));
-                        if ui
-                            .add_sized([116.0, 34.0], egui::Button::new("Scan Network"))
-                            .clicked()
-                        {
+                        if btn_action(ui, "Scan Network", Some(Vec2::new(116.0, 34.0))).clicked() {
                             self.show_discovery_panel = true;
                             self.engine.start_network_scan();
                         }
-                        let add = egui::Button::new(
-                            RichText::new("+ Add Camera").strong().color(BG_CANVAS),
-                        )
-                        .fill(ACCENT)
-                        .stroke(Stroke::NONE);
-                        if ui.add_sized([120.0, 34.0], add).clicked() {
+                        if btn_primary(ui, "+ Add Camera", Some(Vec2::new(120.0, 34.0))).clicked() {
                             self.open_new_camera();
                         }
                     });
@@ -767,7 +773,7 @@ impl OverlookApp {
 
         let mut pending_action: Option<CameraAction> = None;
 
-        // Enlarged single-camera focus mode with Manual Recording (REC) toolbar
+        // Enlarged single-camera focus mode with clean minimal top bar + centered bottom conventional control bar
         if let Some(enlarged_id) = self.enlarged_cam.clone() {
             if let Some((idx, cam)) = self
                 .config
@@ -780,99 +786,96 @@ impl OverlookApp {
                 let is_manual_rec = self.engine.is_manual_recording(&cam.id);
                 let has_hw_controls =
                     cam.capabilities.ptz || cam.capabilities.zoom || cam.capabilities.light;
-                Frame::new()
-                    .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(12, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if ui.button("< All Cameras").clicked() {
-                                pending_action = Some(CameraAction::ExitEnlarge);
-                            }
-                            ui.separator();
-                            ui.label(RichText::new(&cam.name).strong().size(13.5).color(TEXT_PRIMARY));
 
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("Settings").clicked() {
-                                    pending_action = Some(CameraAction::OpenSettings(cam.id.clone()));
-                                }
-                                if ui.button("Snapshot").clicked() {
-                                    pending_action = Some(CameraAction::Snapshot(cam.id.clone()));
-                                }
+                // Minimal top back-strip
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if btn_action(ui, "< All Cameras", None).clicked() {
+                        pending_action = Some(CameraAction::ExitEnlarge);
+                    }
+                    ui.label(
+                        RichText::new(&cam.name)
+                            .strong()
+                            .size(13.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                });
 
-                                // Minimalist togglable PTZ / Zoom / Light Controls HUD button
-                                if has_hw_controls {
-                                    let hud_active = self.show_ptz_hud;
-                                    let ctrl_btn = egui::Button::new(
-                                        RichText::new("Controls")
-                                            .size(12.0)
-                                            .strong()
-                                            .color(if hud_active { BG_CANVAS } else { TEXT_PRIMARY }),
-                                    )
-                                    .fill(if hud_active { ACCENT } else { BG_CARD })
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if hud_active { ACCENT } else { BORDER_SUBTLE },
-                                    ))
-                                    .corner_radius(CornerRadius::same(6));
-                                    if ui.add(ctrl_btn).clicked() {
-                                        pending_action = Some(CameraAction::TogglePtzHud);
-                                    }
-                                }
+                ui.add_space(6.0);
+                let control_bar_h = 46.0;
+                let avail = ui.available_size();
+                let video_size = Vec2::new(avail.x, (avail.y - control_bar_h - 8.0).max(160.0));
+                if let Some(act) = self.draw_camera_tile(ui, &cam, idx, video_size, true) {
+                    pending_action = Some(act);
+                }
 
-                                // Per-camera Audio Recording Toggle
+                ui.add_space(8.0);
+
+                // Pixel-perfect bottom-centered control pill relative to the camera
+                let pill_w = if has_hw_controls { 392.0 } else { 308.0 };
+                let left_pad = ((avail.x - pill_w) * 0.5).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(left_pad);
+                    Frame::new()
+                        .fill(BG_PANEL)
+                        .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
+                        .corner_radius(CornerRadius::same(99))
+                        .inner_margin(Margin::symmetric(14, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+
+                                // Left of Record: Audio toggle & Snapshot action
                                 let audio_on = cam.audio_enabled;
-                                let audio_btn = egui::Button::new(
-                                    RichText::new(if audio_on { "Audio ON" } else { "Audio OFF" })
-                                        .size(11.5)
-                                        .color(if audio_on { ACCENT_BRIGHT } else { TEXT_MUTED }),
+                                if btn_toggle(
+                                    ui,
+                                    if audio_on { "Audio" } else { "Muted" },
+                                    audio_on,
+                                    None,
+                                    Some(Vec2::new(62.0, 28.0)),
                                 )
-                                .fill(if audio_on {
-                                    Color32::from_rgba_unmultiplied(16, 185, 129, 22)
-                                } else {
-                                    BG_CARD
-                                })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if audio_on {
-                                        Color32::from_rgba_unmultiplied(16, 185, 129, 75)
-                                    } else {
-                                        BORDER_SUBTLE
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(6));
-                                if ui.add(audio_btn).clicked() {
+                                .clicked()
+                                {
                                     pending_action = Some(CameraAction::ToggleAudio(cam.id.clone()));
                                 }
 
-                                // Per-camera Manual Recording Toggle (auto-splits at segment_seconds)
-                                let rec_btn = egui::Button::new(
-                                    RichText::new(if is_manual_rec { "Stop REC" } else { "REC" })
-                                        .size(12.0)
-                                        .strong()
-                                        .color(if is_manual_rec { TEXT_PRIMARY } else { ERR_ROSE }),
-                                )
-                                .fill(if is_manual_rec {
-                                    ERR_ROSE
-                                } else {
-                                    Color32::from_rgba_unmultiplied(244, 63, 94, 24)
-                                })
-                                .stroke(Stroke::new(1.0_f32, ERR_ROSE))
-                                .corner_radius(CornerRadius::same(6));
-                                if ui.add(rec_btn).clicked() {
-                                    pending_action = Some(CameraAction::ToggleManualRec(cam.id.clone()));
+                                if btn_action(ui, "Snapshot", Some(Vec2::new(72.0, 28.0))).clicked()
+                                {
+                                    pending_action = Some(CameraAction::Snapshot(cam.id.clone()));
+                                }
+
+                                ui.add_space(4.0);
+
+                                // Dead-center conventional Record (red circle) / Stop (red square) button
+                                if draw_conventional_record_btn(ui, is_manual_rec) {
+                                    pending_action =
+                                        Some(CameraAction::ToggleManualRec(cam.id.clone()));
+                                }
+
+                                ui.add_space(4.0);
+
+                                // Right of Record: Optional Controls toggle & Settings action
+                                if has_hw_controls
+                                    && btn_toggle(
+                                        ui,
+                                        "Controls",
+                                        self.show_ptz_hud,
+                                        Some(ACCENT_BRIGHT),
+                                        Some(Vec2::new(74.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    pending_action = Some(CameraAction::TogglePtzHud);
+                                }
+
+                                if btn_action(ui, "Settings", Some(Vec2::new(68.0, 28.0))).clicked()
+                                {
+                                    pending_action =
+                                        Some(CameraAction::OpenSettings(cam.id.clone()));
                                 }
                             });
                         });
-                    });
-
-                ui.add_space(8.0);
-                let avail = ui.available_size();
-                if let Some(act) = self.draw_camera_tile(ui, &cam, idx, avail, true) {
-                    pending_action = Some(act);
-                }
+                });
 
                 // Minimalist floating Controls HUD (PTZ / Zoom / Spotlight / Presets)
                 if has_hw_controls && self.show_ptz_hud {
@@ -888,21 +891,31 @@ impl OverlookApp {
             }
         }
 
-        // Adaptive Masonry Layout (auto-adjusts smoothly to 1, 2, 3, 4, 5+ cameras)
+        // Adaptive / Spotlight / Equal Layout driven by persisted `config.layout`
         let cams = self.config.cameras.clone();
         let n = cams.len();
-        let spacing = 10.0;
+        let spacing = self.config.layout.tile_gap.clamp(4.0, 20.0);
         let avail = ui.available_size();
+        self.drop_target_idx = None;
+
+        let use_spotlight = match self.config.layout.mode {
+            LayoutMode::Spotlight => n >= 2,
+            LayoutMode::Auto => n == 3 || n == 5,
+            LayoutMode::Equal => false,
+        };
 
         if n == 1 {
             if let Some(act) = self.draw_camera_tile(ui, &cams[0], 0, avail, false) {
                 pending_action = Some(act);
             }
-        } else if n == 3 {
-            // 1 large spotlight on left (65%) + 2 stacked tiles on right (35%)
-            let left_w = (avail.x - spacing) * 0.65;
-            let right_w = avail.x - spacing - left_w;
-            let right_h = (avail.y - spacing) * 0.5;
+        } else if use_spotlight {
+            // Primary spotlight on left + stacked/scrolled secondary feeds on right
+            let ratio = self.config.layout.spotlight_ratio.clamp(0.50, 0.78);
+            let left_w = (avail.x - spacing) * ratio;
+            let right_w = (avail.x - spacing - left_w).max(180.0);
+            let side_count = n - 1;
+            let side_h = ((avail.y - spacing * (side_count as f32 - 1.0)) / side_count as f32)
+                .max(150.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(spacing);
                 if let Some(act) =
@@ -912,16 +925,22 @@ impl OverlookApp {
                 }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::splat(spacing);
-                    if let Some(act) =
-                        self.draw_camera_tile(ui, &cams[1], 1, Vec2::new(right_w, right_h), false)
-                    {
-                        pending_action = Some(act);
-                    }
-                    if let Some(act) =
-                        self.draw_camera_tile(ui, &cams[2], 2, Vec2::new(right_w, right_h), false)
-                    {
-                        pending_action = Some(act);
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("spotlight_side_scroll")
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(spacing);
+                            for (i, cam) in cams.iter().enumerate().skip(1) {
+                                if let Some(act) = self.draw_camera_tile(
+                                    ui,
+                                    cam,
+                                    i,
+                                    Vec2::new(right_w, side_h),
+                                    false,
+                                ) {
+                                    pending_action = Some(act);
+                                }
+                            }
+                        });
                 });
             });
         } else {
@@ -929,7 +948,7 @@ impl OverlookApp {
             let rows = (n + cols - 1) / cols;
             let tile_w = ((avail.x - spacing * (cols as f32 - 1.0)) / cols as f32).max(220.0);
             let ideal_h = ((avail.y - spacing * (rows as f32 - 1.0)) / rows as f32)
-                .clamp(190.0, tile_w * 9.0 / 16.0);
+                .clamp(180.0, tile_w * 9.0 / 16.0);
 
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::Grid::new("adaptive_masonry")
@@ -954,6 +973,47 @@ impl OverlookApp {
             });
         }
 
+        // Render floating drag ghost pill & commit reorder on pointer release
+        if let Some(from_idx) = self.dragging_cam_idx {
+            if let Some(pos) = ui.ctx().pointer_hover_pos() {
+                if let Some(cam) = self.config.cameras.get(from_idx) {
+                    egui::Area::new(egui::Id::new("drag_cam_ghost"))
+                        .fixed_pos(pos + Vec2::new(14.0, 14.0))
+                        .interactable(false)
+                        .order(egui::Order::Tooltip)
+                        .show(ui.ctx(), |ui| {
+                            Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(19, 19, 22, 235))
+                                .stroke(Stroke::new(1.2_f32, ACCENT_BRIGHT))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("Moving: {}", cam.name))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                });
+                        });
+                }
+            }
+            if !ui.ctx().input(|i| i.pointer.primary_down()) {
+                if let Some(to_idx) = self.drop_target_idx {
+                    if from_idx != to_idx
+                        && from_idx < self.config.cameras.len()
+                        && to_idx < self.config.cameras.len()
+                    {
+                        self.config.cameras.swap(from_idx, to_idx);
+                        self.persist_config();
+                        self.set_banner("Layout updated", ACCENT_BRIGHT);
+                    }
+                }
+                self.dragging_cam_idx = None;
+                self.drop_target_idx = None;
+            }
+        }
+
         if let Some(act) = pending_action {
             self.handle_camera_action(act);
         }
@@ -968,8 +1028,29 @@ impl OverlookApp {
         is_enlarged: bool,
     ) -> Option<CameraAction> {
         let mut action: Option<CameraAction> = None;
-        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let sense = if is_enlarged || self.zone_edit_mode {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        };
+        let (rect, response) = ui.allocate_exact_size(size, sense);
         let painter = ui.painter_at(rect);
+
+        // Fluid drag-and-drop initiation & drop-target detection
+        if !is_enlarged && !self.zone_edit_mode {
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                self.dragging_cam_idx = Some(idx);
+            }
+            if let Some(drag_from) = self.dragging_cam_idx {
+                if drag_from != idx {
+                    if let Some(pos) = ui.ctx().pointer_hover_pos() {
+                        if rect.contains(pos) {
+                            self.drop_target_idx = Some(idx);
+                        }
+                    }
+                }
+            }
+        }
 
         let tel = self.telemetry.get(&cam.id).cloned();
         let status = tel.as_ref().map(|t| t.status).unwrap_or(CameraStatus::Offline);
@@ -1047,18 +1128,10 @@ impl OverlookApp {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(btn_rect));
                 child.centered_and_justified(|ui| {
                     if auth_failed {
-                        let b = egui::Button::new(
-                            RichText::new("Enter Credentials")
-                                .size(12.0)
-                                .color(BG_CANVAS)
-                                .strong(),
-                        )
-                        .fill(WARN_AMBER)
-                        .stroke(Stroke::NONE);
-                        if ui.add(b).clicked() {
+                        if btn_primary(ui, "Enter Credentials", None).clicked() {
                             action = Some(CameraAction::OpenSettings(cam.id.clone()));
                         }
-                    } else if ui.button("Retry Connection").clicked() {
+                    } else if btn_action(ui, "Retry Connection", None).clicked() {
                         action = Some(CameraAction::Retry(cam.id.clone()));
                     }
                 });
@@ -1199,80 +1272,103 @@ impl OverlookApp {
             }
         });
 
-        // Top HUD overlay
-        let hud_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 32.0));
-        painter.rect_filled(hud_rect, 0.0, Color32::from_rgba_unmultiplied(9, 9, 11, 175));
+        // Top HUD overlay (respects `auto_hide_headers` & `show_hud_stats`)
+        let show_hud = !self.config.layout.auto_hide_headers || response.hovered() || is_enlarged;
+        if show_hud {
+            let hud_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 32.0));
+            painter.rect_filled(hud_rect, 0.0, Color32::from_rgba_unmultiplied(12, 12, 14, 175));
 
-        let dot_col = if !cam.enabled {
-            TEXT_MUTED
-        } else if auth_failed {
-            WARN_AMBER
-        } else {
-            match status {
-                CameraStatus::Online => ACCENT_BRIGHT,
-                CameraStatus::Connecting => WARN_AMBER,
-                _ => ERR_ROSE,
-            }
-        };
-        painter.circle_filled(Pos2::new(rect.left() + 14.0, rect.top() + 16.0), 4.2, dot_col);
-        painter.text(
-            Pos2::new(rect.left() + 26.0, rect.top() + 16.0),
-            egui::Align2::LEFT_CENTER,
-            &cam.name,
-            egui::FontId::proportional(13.0),
-            TEXT_PRIMARY,
-        );
-
-        let mut right_cursor = rect.right() - 12.0;
-        if is_recording {
-            let rec_rect = Rect::from_min_max(
-                Pos2::new(right_cursor - 36.0, rect.top() + 7.0),
-                Pos2::new(right_cursor, rect.top() + 25.0),
-            );
-            painter.rect_filled(rec_rect, 4.0, Color32::from_rgba_unmultiplied(244, 63, 94, 210));
+            let dot_col = if !cam.enabled {
+                TEXT_MUTED
+            } else if auth_failed {
+                WARN_AMBER
+            } else {
+                match status {
+                    CameraStatus::Online => STATUS_OK,
+                    CameraStatus::Connecting => WARN_AMBER,
+                    _ => ERR_ROSE,
+                }
+            };
+            painter.circle_filled(Pos2::new(rect.left() + 14.0, rect.top() + 16.0), 4.2, dot_col);
             painter.text(
-                rec_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "REC",
-                egui::FontId::monospace(10.0),
-                Color32::WHITE,
+                Pos2::new(rect.left() + 26.0, rect.top() + 16.0),
+                egui::Align2::LEFT_CENTER,
+                &cam.name,
+                egui::FontId::proportional(13.0),
+                TEXT_PRIMARY,
             );
-            right_cursor -= 44.0;
-        }
 
-        if let Some(t) = tel {
-            if t.status == CameraStatus::Online {
-                let stats = format!(
-                    "{}x{}  {}  {:.1} fps  {} kbps",
-                    t.width,
-                    t.height,
-                    t.codec.to_uppercase(),
-                    t.fps,
-                    t.bitrate_kbps
+            let mut right_cursor = rect.right() - 12.0;
+            if is_recording {
+                let rec_rect = Rect::from_min_max(
+                    Pos2::new(right_cursor - 36.0, rect.top() + 7.0),
+                    Pos2::new(right_cursor, rect.top() + 25.0),
                 );
+                painter.rect_filled(rec_rect, 4.0, Color32::from_rgba_unmultiplied(239, 68, 68, 210));
                 painter.text(
-                    Pos2::new(right_cursor, rect.top() + 16.0),
-                    egui::Align2::RIGHT_CENTER,
-                    stats,
-                    egui::FontId::monospace(10.5),
-                    TEXT_SECONDARY,
+                    rec_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "REC",
+                    egui::FontId::monospace(10.0),
+                    Color32::WHITE,
                 );
+                right_cursor -= 44.0;
+            }
+
+            if self.config.layout.show_hud_stats {
+                if let Some(t) = tel {
+                    if t.status == CameraStatus::Online {
+                        let stats = format!(
+                            "{}x{}  {}  {:.1} fps  {} kbps",
+                            t.width,
+                            t.height,
+                            t.codec.to_uppercase(),
+                            t.fps,
+                            t.bitrate_kbps
+                        );
+                        painter.text(
+                            Pos2::new(right_cursor, rect.top() + 16.0),
+                            egui::Align2::RIGHT_CENTER,
+                            stats,
+                            egui::FontId::monospace(10.5),
+                            TEXT_SECONDARY,
+                        );
+                    }
+                }
             }
         }
 
-        let border_col = if self.selected_cam_id.as_deref() == Some(&cam.id) {
-            ACCENT
+        // Visual drag-and-drop source dimming & crisp drop-target glow
+        let is_drag_source = self.dragging_cam_idx == Some(idx);
+        let is_drop_target = self.drop_target_idx == Some(idx);
+        if is_drag_source {
+            painter.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(12, 12, 14, 120));
+        } else if is_drop_target {
+            painter.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(125, 170, 220, 32));
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop to Swap",
+                egui::FontId::proportional(14.0),
+                TEXT_PRIMARY,
+            );
+        }
+
+        let (border_w, border_col) = if is_drop_target {
+            (2.2_f32, ACCENT_BRIGHT)
+        } else if self.selected_cam_id.as_deref() == Some(&cam.id) {
+            (1.4_f32, ACCENT_BRIGHT)
         } else if auth_failed {
-            Color32::from_rgba_unmultiplied(245, 158, 11, 140)
+            (1.2_f32, Color32::from_rgba_unmultiplied(234, 179, 8, 140))
         } else if status == CameraStatus::Offline && cam.enabled {
-            Color32::from_rgba_unmultiplied(244, 63, 94, 110)
+            (1.2_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 110))
         } else {
-            BORDER_SUBTLE
+            (1.0_f32, BORDER_SUBTLE)
         };
         painter.rect_stroke(
             rect,
             8.0,
-            Stroke::new(1.2_f32, border_col),
+            Stroke::new(border_w, border_col),
             egui::StrokeKind::Inside,
         );
 
@@ -1422,26 +1518,11 @@ impl OverlookApp {
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let save_btn = egui::Button::new(
-                        RichText::new("Save & Connect")
-                            .strong()
-                            .size(13.0)
-                            .color(BG_CANVAS),
-                    )
-                    .fill(ACCENT)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(6));
-                    if ui.add_sized([160.0, 32.0], save_btn).clicked() {
+                    if btn_primary(ui, "Save & Connect", Some(Vec2::new(160.0, 32.0))).clicked() {
                         should_save = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let del_btn = egui::Button::new(
-                            RichText::new("Delete").size(12.5).color(ERR_ROSE),
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(244, 63, 94, 22))
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add_sized([74.0, 32.0], del_btn).clicked() {
+                        if btn_danger(ui, "Delete", false, Some(Vec2::new(74.0, 32.0))).clicked() {
                             delete_id = Some(cam.id.clone());
                         }
                     });
@@ -1506,7 +1587,7 @@ impl OverlookApp {
                         if self.zone_edit_mode {
                             ui.checkbox(&mut self.draft_zone_is_mask, "Privacy Mask (exclude area)");
                             ui.horizontal(|ui| {
-                                if ui.button("Save Polygon").clicked()
+                                if btn_action(ui, "Save Polygon", None).clicked()
                                     && self.draft_zone_points.len() >= 3
                                 {
                                     cam.zones.push(DetectionZone {
@@ -1522,12 +1603,12 @@ impl OverlookApp {
                                         labels: vec![],
                                     });
                                 }
-                                if ui.button("Clear Points").clicked() {
+                                if btn_action(ui, "Clear Points", None).clicked() {
                                     self.draft_zone_points.clear();
                                 }
                             });
                         }
-                        if !cam.zones.is_empty() && ui.small_button("Remove All Zones").clicked() {
+                        if !cam.zones.is_empty() && btn_danger(ui, "Remove All Zones", false, None).clicked() {
                             cam.zones.clear();
                         }
                     });
@@ -1637,6 +1718,121 @@ impl OverlookApp {
         }
     }
 
+    fn draw_layout_popover(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let mut changed = false;
+
+        egui::Area::new(egui::Id::new("layout_config_popover"))
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 54.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(256.0);
+                        ui.spacing_mut().item_spacing.y = 10.0;
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Layout")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if draw_close_icon_button(ui) {
+                                    close = true;
+                                }
+                            });
+                        });
+
+                        // Segmented Layout Mode picker
+                        Frame::new()
+                            .fill(BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(3))
+                            .show(ui, |ui| {
+                                ui.columns(3, |cols| {
+                                    for (idx, (mode, label)) in [
+                                        (LayoutMode::Auto, "Auto"),
+                                        (LayoutMode::Spotlight, "Spotlight"),
+                                        (LayoutMode::Equal, "Equal"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    {
+                                        let active = self.config.layout.mode == mode;
+                                        if cols[idx]
+                                            .centered_and_justified(|ui| btn_segment(ui, label, active))
+                                            .inner
+                                            .clicked()
+                                        {
+                                            self.config.layout.mode = mode;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            });
+
+                        if self.config.layout.mode != LayoutMode::Equal {
+                            field_label(ui, "Spotlight Split");
+                            let mut pct = (self.config.layout.spotlight_ratio * 100.0).round() as u32;
+                            if ui
+                                .add(egui::Slider::new(&mut pct, 50..=78).suffix("%"))
+                                .changed()
+                            {
+                                self.config.layout.spotlight_ratio = pct as f32 / 100.0;
+                                changed = true;
+                            }
+                        }
+
+                        field_label(ui, "Tile Spacing");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.config.layout.tile_gap, 4.0..=20.0)
+                                    .fixed_decimals(0)
+                                    .suffix(" px"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+
+                        ui.separator();
+
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.layout.show_hud_stats,
+                                "Show FPS & Bitrate",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.layout.auto_hide_headers,
+                                "Auto-Hide Tile Headers",
+                            )
+                            .changed();
+
+                        ui.label(
+                            RichText::new("Drag any camera tile to reorder.")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+            });
+
+        if changed {
+            self.persist_config();
+        }
+        if close {
+            self.show_layout_popover = false;
+        }
+    }
+
     fn draw_ptz_floating_hud(&mut self, ctx: &egui::Context, cam: &CameraConfig) {
         let mut close_hud = false;
         let mut save_preset = false;
@@ -1680,7 +1876,7 @@ impl OverlookApp {
                                 .spacing([6.0, 6.0])
                                 .show(ui, |ui| {
                                     ui.add_space(btn_sz.x);
-                                    let up = ui.add_sized(btn_sz, egui::Button::new("Up"));
+                                    let up = btn_action(ui, "Up", Some(btn_sz));
                                     if up.is_pointer_button_down_on() {
                                         any_held = true;
                                         if self.ptz_active_cam.as_deref() != Some("up") {
@@ -1694,7 +1890,7 @@ impl OverlookApp {
                                     ui.add_space(btn_sz.x);
                                     ui.end_row();
 
-                                    let left = ui.add_sized(btn_sz, egui::Button::new("Left"));
+                                    let left = btn_action(ui, "Left", Some(btn_sz));
                                     if left.is_pointer_button_down_on() {
                                         any_held = true;
                                         if self.ptz_active_cam.as_deref() != Some("left") {
@@ -1706,16 +1902,13 @@ impl OverlookApp {
                                         }
                                     }
 
-                                    let stop = ui.add_sized(
-                                        btn_sz,
-                                        egui::Button::new(RichText::new("Stop").size(11.0).color(TEXT_SECONDARY)),
-                                    );
+                                    let stop = btn_action(ui, "Stop", Some(btn_sz));
                                     if stop.clicked() {
                                         self.ptz_active_cam = None;
                                         self.engine.send_ptz(cam.clone(), PtzCommand::Stop);
                                     }
 
-                                    let right = ui.add_sized(btn_sz, egui::Button::new("Right"));
+                                    let right = btn_action(ui, "Right", Some(btn_sz));
                                     if right.is_pointer_button_down_on() {
                                         any_held = true;
                                         if self.ptz_active_cam.as_deref() != Some("right") {
@@ -1729,7 +1922,7 @@ impl OverlookApp {
                                     ui.end_row();
 
                                     ui.add_space(btn_sz.x);
-                                    let down = ui.add_sized(btn_sz, egui::Button::new("Down"));
+                                    let down = btn_action(ui, "Down", Some(btn_sz));
                                     if down.is_pointer_button_down_on() {
                                         any_held = true;
                                         if self.ptz_active_cam.as_deref() != Some("down") {
@@ -1760,7 +1953,7 @@ impl OverlookApp {
                         if cam.capabilities.zoom {
                             let mut zoom_held = false;
                             ui.horizontal(|ui| {
-                                let z_out = ui.add_sized([54.0, 28.0], egui::Button::new("-"));
+                                let z_out = btn_action(ui, "-", Some(Vec2::new(54.0, 28.0)));
                                 if z_out.is_pointer_button_down_on() {
                                     zoom_held = true;
                                     if self.ptz_active_cam.as_deref() != Some("zout") {
@@ -1774,7 +1967,7 @@ impl OverlookApp {
                                 ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
                                     ui.label(RichText::new("Zoom").size(11.5).color(TEXT_SECONDARY));
                                 });
-                                let z_in = ui.add_sized([54.0, 28.0], egui::Button::new("+"));
+                                let z_in = btn_action(ui, "+", Some(Vec2::new(54.0, 28.0)));
                                 if z_in.is_pointer_button_down_on() {
                                     zoom_held = true;
                                     if self.ptz_active_cam.as_deref() != Some("zin") {
@@ -1797,19 +1990,16 @@ impl OverlookApp {
                         // 3. Spotlight / Floodlight toggle
                         if cam.capabilities.light {
                             let is_on = *self.light_states.get(&cam.id).unwrap_or(&false);
-                            let light_btn = egui::Button::new(
-                                RichText::new(if is_on { "Light: ON" } else { "Light: OFF" })
-                                    .size(12.0)
-                                    .strong()
-                                    .color(if is_on { BG_CANVAS } else { TEXT_PRIMARY }),
+                            let lbl = if is_on { "Light: ON" } else { "Light: OFF" };
+                            if btn_toggle(
+                                ui,
+                                lbl,
+                                is_on,
+                                Some(WARN_AMBER),
+                                Some(Vec2::new(ui.available_width(), 30.0)),
                             )
-                            .fill(if is_on { WARN_AMBER } else { BG_CARD })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if is_on { WARN_AMBER } else { BORDER_INPUT },
-                            ))
-                            .corner_radius(CornerRadius::same(6));
-                            if ui.add_sized([ui.available_width(), 30.0], light_btn).clicked() {
+                            .clicked()
+                            {
                                 let next = !is_on;
                                 self.light_states.insert(cam.id.clone(), next);
                                 self.engine
@@ -1920,15 +2110,7 @@ impl OverlookApp {
                             .color(TEXT_MUTED),
                     );
                     ui.add_space(4.0);
-                    let btn = egui::Button::new(
-                        RichText::new("Add Camera")
-                            .size(12.0)
-                            .strong()
-                            .color(BG_CANVAS),
-                    )
-                    .fill(ACCENT)
-                    .stroke(Stroke::NONE);
-                    if ui.add(btn).clicked() {
+                    if btn_primary(ui, "Add Camera", None).clicked() {
                         self.editing_cam = Some(CameraConfig {
                             id: format!("cam_{}", d.ip.replace('.', "_")),
                             name: d.model.unwrap_or_else(|| format!("{} {}", d.vendor, d.ip)),
@@ -1955,49 +2137,95 @@ impl OverlookApp {
     }
 
     fn draw_events_view(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        card_frame().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
+        // Single-row, cleanly aligned live filter bar (instant updates, zero clutter)
+        let mut filters_changed = false;
+        Frame::new()
+            .fill(BG_PANEL)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
 
-                ui.label(RichText::new("Camera").size(12.0).color(TEXT_SECONDARY));
-                egui::ComboBox::from_id_salt("ev_cam")
-                    .selected_text(&self.filter_camera)
-                    .width(120.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.filter_camera, "all".into(), "all");
-                        for c in &self.config.cameras {
-                            ui.selectable_value(&mut self.filter_camera, c.id.clone(), &c.name);
+                    ui.label(RichText::new("Camera").size(11.5).color(TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("ev_cam")
+                        .selected_text(&self.filter_camera)
+                        .width(126.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(&mut self.filter_camera, "all".into(), "all")
+                                .clicked()
+                            {
+                                filters_changed = true;
+                            }
+                            for c in &self.config.cameras {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.filter_camera,
+                                        c.id.clone(),
+                                        &c.name,
+                                    )
+                                    .clicked()
+                                {
+                                    filters_changed = true;
+                                }
+                            }
+                        });
+
+                    ui.label(RichText::new("Type").size(11.5).color(TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("ev_label")
+                        .selected_text(&self.filter_label)
+                        .width(88.0)
+                        .show_ui(ui, |ui| {
+                            for l in ["all", "person", "vehicle", "animal", "motion"] {
+                                if ui
+                                    .selectable_value(&mut self.filter_label, l.into(), l)
+                                    .clicked()
+                                {
+                                    filters_changed = true;
+                                }
+                            }
+                        });
+
+                    ui.separator();
+
+                    // Segmented time window pills
+                    Frame::new()
+                        .fill(BG_INPUT)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(3, 2))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (h, lbl) in [(1, "1h"), (24, "24h"), (168, "7d"), (720, "30d"), (0, "All")] {
+                                let active = self.filter_hours == h;
+                                if btn_segment(ui, lbl, active).clicked() {
+                                    self.filter_hours = h;
+                                    filters_changed = true;
+                                }
+                            }
+                        });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let conf_resp = ui.add(
+                            egui::Slider::new(&mut self.filter_min_conf, 0.0..=0.95)
+                                .fixed_decimals(2)
+                                .show_value(true),
+                        );
+                        if conf_resp.changed() {
+                            filters_changed = true;
                         }
+                        ui.label(RichText::new("Min Conf").size(11.5).color(TEXT_MUTED));
                     });
-
-                ui.label(RichText::new("Label").size(12.0).color(TEXT_SECONDARY));
-                egui::ComboBox::from_id_salt("ev_label")
-                    .selected_text(&self.filter_label)
-                    .width(96.0)
-                    .show_ui(ui, |ui| {
-                        for l in ["all", "person", "vehicle", "animal", "motion"] {
-                            ui.selectable_value(&mut self.filter_label, l.into(), l);
-                        }
-                    });
-
-                for (h, lbl) in [(1, "1h"), (24, "24h"), (168, "7d"), (720, "30d"), (0, "All")] {
-                    if ui.selectable_label(self.filter_hours == h, lbl).clicked() {
-                        self.filter_hours = h;
-                        self.refresh_db_views();
-                    }
-                }
-
-                ui.add(
-                    egui::Slider::new(&mut self.filter_min_conf, 0.0..=0.95)
-                        .text("Conf")
-                        .fixed_decimals(2),
-                );
-
-                if ui.button("Apply").clicked() {
-                    self.refresh_db_views();
-                }
+                });
             });
-        });
+
+        if filters_changed {
+            self.selected_segments.clear();
+            self.confirm_bulk_delete = false;
+            self.refresh_db_views();
+        }
 
         ui.add_space(12.0);
 
@@ -2013,13 +2241,16 @@ impl OverlookApp {
         }
 
         ui.columns(2, |cols| {
-            cols[0].label(
-                RichText::new(format!("Events ({})", events_clone.len()))
-                    .size(14.0)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            cols[0].add_space(6.0);
+            // Left Column: Events
+            cols[0].horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Events ({})", events_clone.len()))
+                        .size(13.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+            });
+            cols[0].add_space(8.0);
             egui::ScrollArea::vertical()
                 .id_salt("ev_scroll")
                 .show(&mut cols[0], |ui| {
@@ -2031,7 +2262,6 @@ impl OverlookApp {
                         let local_ts: DateTime<Local> = ev.timestamp.into();
                         card_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                // Crisp 16:9 event thumbnail
                                 let thumb_size = Vec2::new(112.0, 63.0);
                                 if let Some(tid) =
                                     ev.thumbnail_path.as_ref().and_then(|p| thumb_ids.get(p))
@@ -2065,15 +2295,19 @@ impl OverlookApp {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(ev.label.to_uppercase())
-                                                .size(11.5)
+                                                .size(11.0)
                                                 .strong()
                                                 .color(ACCENT_BRIGHT),
                                         );
-                                        ui.label(RichText::new(&ev.camera_id).strong().color(TEXT_PRIMARY));
+                                        ui.label(
+                                            RichText::new(&ev.camera_id)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        );
                                     });
                                     ui.label(
                                         RichText::new(format!(
-                                            "{}  |  {:.0}% confidence",
+                                            "{}  |  {:.0}%",
                                             local_ts.format("%Y-%m-%d  %H:%M:%S"),
                                             ev.confidence * 100.0
                                         ))
@@ -2090,94 +2324,124 @@ impl OverlookApp {
                     }
                 });
 
+            // Right Column: Recorded Clips with streamlined, aligned Bulk Utility Bar
+            let total_segs = self.segments.len();
+            let all_selected = total_segs > 0 && self.selected_segments.len() == total_segs;
+            let mut master_checked = all_selected;
+
             cols[1].horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if total_segs > 0 && ui.checkbox(&mut master_checked, "").changed() {
+                    if master_checked {
+                        self.selected_segments = self.segments.iter().map(|s| s.id).collect();
+                    } else {
+                        self.selected_segments.clear();
+                    }
+                    self.confirm_bulk_delete = false;
+                }
                 ui.label(
-                    RichText::new(format!("Recorded Clips ({})", self.segments.len()))
-                        .size(14.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
+                    RichText::new(if self.selected_segments.is_empty() {
+                        format!("Recorded Clips ({total_segs})")
+                    } else {
+                        format!("{} of {total_segs} selected", self.selected_segments.len())
+                    })
+                    .size(13.5)
+                    .strong()
+                    .color(TEXT_PRIMARY),
                 );
+
+                // Contextual bulk actions when clips are selected, or Open Folder when browsing
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if !self.segments.is_empty() && ui.small_button("Delete Filtered").clicked() {
-                        let ids: Vec<uuid::Uuid> = self.segments.iter().map(|s| s.id).collect();
-                        self.request_protected_action(ProtectedAction::DeleteSegments {
-                            ids,
-                            allow_locked: false,
-                        });
-                    }
-                    if !self.selected_segments.is_empty() {
+                    if self.selected_segments.is_empty() {
+                        if btn_launch(ui, "Open Folder").clicked() {
+                            let target_dir = if self.filter_camera != "all" {
+                                let cam_sub = self.config.storage.hot_dir.join(&self.filter_camera);
+                                if cam_sub.exists() {
+                                    cam_sub
+                                } else {
+                                    self.config.storage.hot_dir.clone()
+                                }
+                            } else {
+                                self.config.storage.hot_dir.clone()
+                            };
+                            let _ = std::fs::create_dir_all(&target_dir);
+                            open_path_in_os(&target_dir.to_string_lossy());
+                        }
+                    } else {
                         let sel_count = self.selected_segments.len();
-                        let del_sel = egui::Button::new(
-                            RichText::new(format!("Delete ({sel_count})"))
-                                .size(11.0)
-                                .color(ERR_ROSE),
-                        )
-                        .fill(Color32::from_rgba_unmultiplied(244, 63, 94, 22))
-                        .stroke(Stroke::NONE);
-                        if ui.add(del_sel).clicked() {
-                            let ids: Vec<uuid::Uuid> =
-                                self.selected_segments.iter().copied().collect();
-                            self.request_protected_action(ProtectedAction::DeleteSegments {
-                                ids,
-                                allow_locked: false,
-                            });
+                        if self.confirm_bulk_delete {
+                            if btn_action(ui, "Cancel", None).clicked() {
+                                self.confirm_bulk_delete = false;
+                            }
+                            if btn_danger(ui, &format!("Confirm Delete ({sel_count})"), true, None)
+                                .clicked()
+                            {
+                                self.confirm_bulk_delete = false;
+                                let ids: Vec<uuid::Uuid> =
+                                    self.selected_segments.iter().copied().collect();
+                                self.request_protected_action(ProtectedAction::DeleteSegments {
+                                    ids,
+                                    allow_locked: false,
+                                });
+                            }
+                        } else {
+                            if btn_danger(ui, "Delete", false, None).clicked() {
+                                self.confirm_bulk_delete = true;
+                            }
+                            if btn_action(ui, "Unlock", None).clicked() {
+                                let ids: Vec<uuid::Uuid> =
+                                    self.selected_segments.iter().copied().collect();
+                                self.request_protected_action(ProtectedAction::UnlockSegments(ids));
+                            }
+                            if btn_action(ui, "Lock", None).clicked() {
+                                let ids: Vec<uuid::Uuid> =
+                                    self.selected_segments.iter().copied().collect();
+                                let _ = self.engine.db.set_segments_locked(&ids, true);
+                                self.selected_segments.clear();
+                                self.refresh_db_views();
+                                self.set_banner("Selected clips locked", WARN_AMBER);
+                            }
                         }
-                        if ui.small_button("Unlock").clicked() {
-                            let ids: Vec<uuid::Uuid> =
-                                self.selected_segments.iter().copied().collect();
-                            self.request_protected_action(ProtectedAction::UnlockSegments(ids));
-                        }
-                        if ui.small_button("Lock").clicked() {
-                            let ids: Vec<uuid::Uuid> =
-                                self.selected_segments.iter().copied().collect();
-                            let _ = self.engine.db.set_segments_locked(&ids, true);
-                            self.selected_segments.clear();
-                            self.refresh_db_views();
-                            self.set_banner("Selected clips locked", WARN_AMBER);
-                        }
-                        if ui.small_button("Clear").clicked() {
-                            self.selected_segments.clear();
-                        }
-                    } else if !self.segments.is_empty() && ui.small_button("Select All").clicked() {
-                        self.selected_segments = self.segments.iter().map(|s| s.id).collect();
                     }
                 });
             });
-            cols[1].add_space(6.0);
+            cols[1].add_space(8.0);
+
             let segs_snapshot = self.segments.clone();
             let mut single_lock_toggle: Option<(uuid::Uuid, bool)> = None;
-            let mut single_delete: Option<(uuid::Uuid, bool)> = None;
             egui::ScrollArea::vertical()
                 .id_salt("seg_scroll")
                 .show(&mut cols[1], |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     if segs_snapshot.is_empty() {
-                        ui.label(RichText::new("No recorded clips yet").color(TEXT_MUTED));
+                        ui.label(RichText::new("No recorded clips in this window").color(TEXT_MUTED));
                     }
                     for seg in &segs_snapshot {
                         let local_ts: DateTime<Local> = seg.start_time.into();
                         let mut is_sel = self.selected_segments.contains(&seg.id);
                         card_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 if ui.checkbox(&mut is_sel, "").changed() {
                                     if is_sel {
                                         self.selected_segments.insert(seg.id);
                                     } else {
                                         self.selected_segments.remove(&seg.id);
                                     }
+                                    self.confirm_bulk_delete = false;
                                 }
                                 ui.vertical(|ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&seg.camera_id).strong().color(TEXT_PRIMARY));
+                                        ui.label(
+                                            RichText::new(&seg.camera_id)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        );
                                         ui.label(
                                             RichText::new(seg.tier.to_uppercase())
                                                 .size(10.0)
-                                                .color(if seg.tier == "cold" {
-                                                    Color32::from_rgb(96, 165, 250)
-                                                } else {
-                                                    ACCENT_BRIGHT
-                                                }),
+                                                .color(TEXT_MUTED),
                                         );
                                         if seg.locked {
                                             ui.label(
@@ -2203,13 +2467,7 @@ impl OverlookApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        if ui
-                                            .small_button(RichText::new("Del").color(ERR_ROSE))
-                                            .clicked()
-                                        {
-                                            single_delete = Some((seg.id, seg.locked));
-                                        }
+                                        ui.spacing_mut().item_spacing.x = 6.0;
                                         let lock_lbl = if seg.locked { "Unlock" } else { "Lock" };
                                         if ui.small_button(lock_lbl).clicked() {
                                             single_lock_toggle = Some((seg.id, !seg.locked));
@@ -2227,19 +2485,9 @@ impl OverlookApp {
                 if target_locked {
                     let _ = self.engine.db.set_segment_locked(id, true);
                     self.refresh_db_views();
-                    self.set_banner("Recording locked (protected from deletion)", WARN_AMBER);
+                    self.set_banner("Recording locked", WARN_AMBER);
                 } else {
                     self.request_protected_action(ProtectedAction::UnlockSegments(vec![id]));
-                }
-            }
-            if let Some((id, is_locked)) = single_delete {
-                if is_locked {
-                    self.set_banner("Unlock recording before deleting", WARN_AMBER);
-                } else {
-                    let _ = self.engine.db.delete_segments_with_files(&[id], false);
-                    self.selected_segments.remove(&id);
-                    self.refresh_db_views();
-                    self.set_banner("Recording deleted", TEXT_SECONDARY);
                 }
             }
         });
@@ -2247,25 +2495,13 @@ impl OverlookApp {
 
     fn draw_settings_view(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
             for (st, lbl) in [
                 (SettingsTab::Storage, "Storage & System"),
                 (SettingsTab::Security, "Security & PIN"),
                 (SettingsTab::Integrations, "Integrations"),
             ] {
-                let active = self.settings_tab == st;
-                let btn = egui::Button::new(
-                    RichText::new(lbl)
-                        .size(13.0)
-                        .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
-                )
-                .fill(if active { BG_CARD } else { Color32::TRANSPARENT })
-                .stroke(if active {
-                    Stroke::new(1.0_f32, BORDER_SUBTLE)
-                } else {
-                    Stroke::NONE
-                });
-                if ui.add(btn).clicked() {
+                if btn_segment(ui, lbl, self.settings_tab == st).clicked() {
                     self.settings_tab = st;
                 }
             }
@@ -2413,7 +2649,7 @@ impl OverlookApp {
                 });
 
                 ui.add_space(10.0);
-                if ui.button("Run Cleanup Now").clicked() {
+                if btn_action(ui, "Run Cleanup Now", None).clicked() {
                     match self.engine.run_storage_cleanup(&self.config) {
                         Ok(s) => self.set_banner(
                             format!(
@@ -2519,7 +2755,7 @@ impl OverlookApp {
                         self.config.server.port = port_u32 as u16;
                         changed = true;
                     }
-                    if self.config.server.web_ui_enabled && ui.button("Open Web UI").clicked() {
+                    if self.config.server.web_ui_enabled && btn_launch(ui, "Open Web UI").clicked() {
                         let url = format!(
                             "http://{}:{}",
                             self.config.server.bind_addr, self.config.server.port
@@ -2596,14 +2832,8 @@ impl OverlookApp {
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let save_btn = egui::Button::new(
-                        RichText::new(if has_pin { "Update PIN" } else { "Set PIN" })
-                            .strong()
-                            .color(BG_CANVAS),
-                    )
-                    .fill(ACCENT)
-                    .stroke(Stroke::NONE);
-                    if ui.add(save_btn).clicked() {
+                    let lbl = if has_pin { "Update PIN" } else { "Set PIN" };
+                    if btn_primary(ui, lbl, None).clicked() {
                         if self.new_pin_draft.len() < 4 {
                             self.set_banner("PIN must be at least 4 characters", WARN_AMBER);
                         } else if self.new_pin_draft != self.confirm_pin_draft {
@@ -2618,15 +2848,12 @@ impl OverlookApp {
                     }
 
                     if has_pin {
-                        if ui
-                            .button(RichText::new("Remove PIN").color(ERR_ROSE))
-                            .clicked()
-                        {
+                        if btn_danger(ui, "Remove PIN", false, None).clicked() {
                             self.config.security.set_pin("");
                             changed = true;
                             self.set_banner("PIN removed", TEXT_SECONDARY);
                         }
-                        if ui.button("Lock App Now").clicked() {
+                        if btn_action(ui, "Lock App Now", None).clicked() {
                             self.app_locked = true;
                             self.pin_entry.clear();
                             self.pin_error = None;
@@ -2744,7 +2971,7 @@ impl OverlookApp {
                             .show(ui, |ui| {
                                 ui.set_width(300.0);
                                 ui.horizontal(|ui| {
-                                    draw_brand_mark(ui);
+                                    draw_brand_mark(ui, &mut self.brand_icon);
                                     ui.label(
                                         RichText::new("Unlock Overlook")
                                             .size(16.0)
@@ -2768,12 +2995,8 @@ impl OverlookApp {
                                 }
 
                                 ui.add_space(12.0);
-                                let btn = egui::Button::new(
-                                    RichText::new("Unlock").strong().color(BG_CANVAS),
-                                )
-                                .fill(ACCENT)
-                                .stroke(Stroke::NONE);
-                                if ui.add_sized([ui.available_width(), 32.0], btn).clicked()
+                                if btn_primary(ui, "Unlock", Some(Vec2::new(ui.available_width(), 32.0)))
+                                    .clicked()
                                     || submitted
                                 {
                                     if self.config.security.verify_pin(&self.pin_entry) {
@@ -2827,10 +3050,7 @@ impl OverlookApp {
                 }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    let ok = egui::Button::new(RichText::new("Confirm").strong().color(BG_CANVAS))
-                        .fill(ACCENT)
-                        .stroke(Stroke::NONE);
-                    if ui.add_sized([120.0, 30.0], ok).clicked() || enter {
+                    if btn_primary(ui, "Confirm", Some(Vec2::new(120.0, 30.0))).clicked() || enter {
                         if self.config.security.verify_pin(&self.pin_entry) {
                             verified = true;
                         } else {
@@ -2838,7 +3058,7 @@ impl OverlookApp {
                             self.pin_entry.clear();
                         }
                     }
-                    if ui.add_sized([90.0, 30.0], egui::Button::new("Cancel")).clicked() {
+                    if btn_action(ui, "Cancel", Some(Vec2::new(90.0, 30.0))).clicked() {
                         cancel = true;
                     }
                 });
@@ -2860,7 +3080,7 @@ impl OverlookApp {
     fn draw_integrations_settings(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if ui.button("+ Webhook").clicked() {
+            if btn_action(ui, "+ Webhook", None).clicked() {
                 self.config.providers.push(ProviderConfig::Webhook {
                     id: format!("wh_{}", self.config.providers.len() + 1),
                     name: "Webhook".into(),
@@ -2870,7 +3090,7 @@ impl OverlookApp {
                 });
                 self.persist_config();
             }
-            if ui.button("+ SMTP Email").clicked() {
+            if btn_action(ui, "+ SMTP Email", None).clicked() {
                 self.config.providers.push(ProviderConfig::Smtp {
                     id: format!("smtp_{}", self.config.providers.len() + 1),
                     name: "Email".into(),
@@ -2885,7 +3105,7 @@ impl OverlookApp {
                 });
                 self.persist_config();
             }
-            if ui.button("+ ntfy Push").clicked() {
+            if btn_action(ui, "+ ntfy Push", None).clicked() {
                 self.config.providers.push(ProviderConfig::Ntfy {
                     id: format!("ntfy_{}", self.config.providers.len() + 1),
                     name: "ntfy".into(),
@@ -2896,7 +3116,7 @@ impl OverlookApp {
                 });
                 self.persist_config();
             }
-            if ui.button("+ Discord").clicked() {
+            if btn_action(ui, "+ Discord", None).clicked() {
                 self.config.providers.push(ProviderConfig::Discord {
                     id: format!("disc_{}", self.config.providers.len() + 1),
                     name: "Discord".into(),
@@ -3023,6 +3243,145 @@ impl OverlookApp {
     }
 }
 
+#[cfg(windows)]
+fn draw_win_minimize_btn(ui: &mut egui::Ui) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 44.0), Sense::click());
+    let bg = if resp.hovered() {
+        Color32::from_rgb(33, 45, 64)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 0.0, bg);
+    let c = rect.center();
+    p.line_segment(
+        [Pos2::new(c.x - 5.5, c.y + 1.0), Pos2::new(c.x + 5.5, c.y + 1.0)],
+        Stroke::new(1.3_f32, fg),
+    );
+    resp.on_hover_text("Minimize").clicked()
+}
+
+#[cfg(windows)]
+fn draw_win_maximize_btn(ui: &mut egui::Ui, is_maximized: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 44.0), Sense::click());
+    let bg = if resp.hovered() {
+        Color32::from_rgb(33, 45, 64)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 0.0, bg);
+    let c = rect.center();
+    if is_maximized {
+        let back = Rect::from_center_size(Pos2::new(c.x + 1.5, c.y - 1.5), Vec2::splat(8.5));
+        let front = Rect::from_center_size(Pos2::new(c.x - 1.5, c.y + 1.5), Vec2::splat(8.5));
+        p.rect_stroke(back, 1.0, Stroke::new(1.2_f32, fg), egui::StrokeKind::Inside);
+        p.rect_filled(front, 1.0, if resp.hovered() { bg } else { BG_PANEL });
+        p.rect_stroke(front, 1.0, Stroke::new(1.2_f32, fg), egui::StrokeKind::Inside);
+    } else {
+        let sq = Rect::from_center_size(c, Vec2::splat(10.0));
+        p.rect_stroke(sq, 1.0, Stroke::new(1.2_f32, fg), egui::StrokeKind::Inside);
+    }
+    resp.on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
+        .clicked()
+}
+
+#[cfg(windows)]
+fn draw_win_close_btn(ui: &mut egui::Ui) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(44.0, 44.0), Sense::click());
+    let bg = if resp.hovered() {
+        ERR_ROSE
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if resp.hovered() { Color32::WHITE } else { TEXT_SECONDARY };
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 0.0, bg);
+    let c = rect.center();
+    let d = 5.0;
+    p.line_segment(
+        [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+        Stroke::new(1.4_f32, fg),
+    );
+    p.line_segment(
+        [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+        Stroke::new(1.4_f32, fg),
+    );
+    resp.on_hover_text("Close").clicked()
+}
+
+#[cfg(windows)]
+fn handle_borderless_resize(ctx: &egui::Context) {
+    let rect = ctx.screen_rect();
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let margin = 6.0;
+    let left = pos.x <= rect.left() + margin;
+    let right = pos.x >= rect.right() - margin;
+    let top = pos.y <= rect.top() + margin;
+    let bottom = pos.y >= rect.bottom() - margin;
+
+    let dir = match (left, right, top, bottom) {
+        (true, _, true, _) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+        (_, true, true, _) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+        (true, _, _, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+        (_, true, _, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+        (true, _, _, _) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+        (_, true, _, _) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+        (_, _, true, _) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+        (_, _, _, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+        _ => None,
+    };
+
+    if let Some((resize_dir, cursor)) = dir {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+        }
+    }
+}
+
+/// Conventional circular Record / Stop button (crimson dot inside ring; square stop when recording).
+fn draw_conventional_record_btn(ui: &mut egui::Ui, is_recording: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let p = ui.painter_at(rect);
+    let c = rect.center();
+    let ring_col = if is_recording {
+        ERR_ROSE
+    } else if resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    p.circle_filled(
+        c,
+        14.0,
+        if is_recording {
+            Color32::from_rgba_unmultiplied(239, 68, 68, 36)
+        } else if resp.hovered() {
+            BG_CARD
+        } else {
+            BG_INPUT
+        },
+    );
+    p.circle_stroke(c, 13.0, Stroke::new(1.6_f32, ring_col));
+    if is_recording {
+        let sq = Rect::from_center_size(c, Vec2::splat(9.5));
+        p.rect_filled(sq, 2.0, ERR_ROSE);
+    } else {
+        p.circle_filled(c, 5.5, ERR_ROSE);
+    }
+    resp.on_hover_text(if is_recording {
+        "Stop Manual Recording"
+    } else {
+        "Start Manual Recording"
+    })
+    .clicked()
+}
+
 /// Crisp, standard geometric `X` close icon button with hover highlight & instant collapse.
 fn draw_close_icon_button(ui: &mut egui::Ui) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
@@ -3134,13 +3493,26 @@ fn fit_aspect_rect(container: Rect, aspect: f32) -> Rect {
     Rect::from_center_size(container.center(), Vec2::new(w, h))
 }
 
-fn draw_brand_mark(ui: &mut egui::Ui) {
+fn draw_brand_mark(ui: &mut egui::Ui, cache: &mut Option<TextureHandle>) {
+    if cache.is_none() {
+        if let Ok(img) = image::load_from_memory(APP_ICON_PNG) {
+            let rgba = img.to_rgba8();
+            let ci = ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            );
+            *cache = Some(ui.ctx().load_texture("overlook_brand_icon", ci, TextureOptions::LINEAR));
+        }
+    }
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-    let p = ui.painter_at(rect);
-    let c = rect.center();
-    p.circle_filled(c, 10.0, Color32::from_rgba_unmultiplied(16, 185, 129, 32));
-    p.circle_stroke(c, 9.5, Stroke::new(1.5_f32, ACCENT));
-    p.circle_filled(c, 3.5, ACCENT_BRIGHT);
+    if let Some(tex) = cache.as_ref() {
+        ui.painter_at(rect).image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
 }
 
 fn card_frame() -> Frame {
@@ -3212,12 +3584,12 @@ fn configure_theme(ctx: &egui::Context) {
     visuals.widgets.inactive.bg_fill = BG_CARD;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(32, 32, 40);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 84));
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 38, 44);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(72, 72, 82));
     visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(39, 39, 48);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(46, 46, 54);
     visuals.widgets.active.corner_radius = CornerRadius::same(6);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(16, 185, 129, 65);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(125, 170, 220, 48);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_BRIGHT);
 
     style.visuals = visuals;
@@ -3234,11 +3606,21 @@ fn main() -> eframe::Result<()> {
     let engine = OverlookEngine::start(default_config_path())
         .expect("failed to start Overlook NVR engine");
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Overlook")
+        .with_inner_size([1360.0, 840.0])
+        .with_min_inner_size([960.0, 600.0])
+        .with_resizable(true);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+    #[cfg(windows)]
+    {
+        viewport = viewport.with_decorations(false);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Overlook")
-            .with_inner_size([1360.0, 840.0])
-            .with_min_inner_size([960.0, 600.0]),
+        viewport,
         ..Default::default()
     };
 

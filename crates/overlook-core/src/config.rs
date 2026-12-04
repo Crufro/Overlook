@@ -63,6 +63,58 @@ pub fn hash_pin(pin: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutMode {
+    Auto,
+    Spotlight,
+    Equal,
+}
+
+impl Default for LayoutMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayoutConfig {
+    #[serde(default)]
+    pub mode: LayoutMode,
+    /// Primary spotlight width ratio (0.50..=0.78)
+    #[serde(default = "default_spotlight_ratio")]
+    pub spotlight_ratio: f32,
+    /// Spacing between camera tiles in pixels (4.0..=20.0)
+    #[serde(default = "default_tile_gap")]
+    pub tile_gap: f32,
+    /// Show resolution, codec, FPS, and bitrate in tile HUD
+    #[serde(default = "default_true")]
+    pub show_hud_stats: bool,
+    /// Only show camera name HUD on hover for clean full-bleed monitoring
+    #[serde(default)]
+    pub auto_hide_headers: bool,
+}
+
+fn default_spotlight_ratio() -> f32 {
+    0.65
+}
+
+fn default_tile_gap() -> f32 {
+    10.0
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self {
+            mode: LayoutMode::Auto,
+            spotlight_ratio: default_spotlight_ratio(),
+            tile_gap: default_tile_gap(),
+            show_hud_stats: true,
+            auto_hide_headers: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlookConfig {
     #[serde(default)]
@@ -73,6 +125,8 @@ pub struct OverlookConfig {
     pub ai: AiConfig,
     #[serde(default)]
     pub security: SecurityConfig,
+    #[serde(default)]
+    pub layout: LayoutConfig,
     #[serde(default)]
     pub active_profile: String,
     #[serde(default = "default_profiles")]
@@ -92,6 +146,7 @@ impl Default for OverlookConfig {
             storage: StorageConfig::default(),
             ai: AiConfig::default(),
             security: SecurityConfig::default(),
+            layout: LayoutConfig::default(),
             active_profile: "Home".to_string(),
             profiles: default_profiles(),
             schedule: Vec::new(),
