@@ -53,7 +53,7 @@ jobs:
           path: Overlook-windows-x64.zip
 
   build-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
