@@ -64,6 +64,11 @@ impl OverlookEngine {
 
         let cfg = OverlookConfig::load(&config_path)?;
         let db = Database::open(&cfg.storage.data_dir.join("overlook.db"))?;
+        if let Ok(fixed) = db.reconcile_orphaned_segments() {
+            if fixed > 0 {
+                info!(fixed, "reconciled orphaned recording segments from previous run");
+            }
+        }
         let ingest = Arc::new(IngestManager::new());
         let alerts = Arc::new(AlertDispatcher::new(30));
         let ptz = Arc::new(OnvifPtzClient::new());
@@ -440,6 +445,27 @@ impl OverlookEngine {
                 tracing::warn!(camera = %cam.id, error = %err, "ONVIF PTZ command failed");
             }
         });
+    }
+
+    pub fn shutdown(&self) {
+        let runtimes = self.runtimes.clone();
+        self.rt.block_on(async move {
+            let mut guard = runtimes.write().await;
+            for (_, rt) in guard.drain() {
+                rt.stop();
+            }
+        });
+        if let Ok(mut man) = self.manual_recorders.lock() {
+            for (_, h) in man.drain() {
+                h.abort();
+            }
+        }
+        if let Ok(mut web) = self.web_server_task.lock() {
+            if let Some(h) = web.take() {
+                h.abort();
+            }
+        }
+        let _ = self.db.reconcile_orphaned_segments();
     }
 }
 

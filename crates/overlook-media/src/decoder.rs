@@ -53,7 +53,10 @@ impl HwPreviewDecoder {
                 };
 
                 let mut cmd = Command::new(overlook_core::resolve_ffmpeg_bin());
-                cmd.args(["-hide_banner", "-loglevel", "error"]);
+                cmd.kill_on_drop(true)
+                    .args(["-hide_banner", "-loglevel", "error"]);
+                #[cfg(windows)]
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
                 if hw_decode != "none" && !hw_decode.is_empty() {
                     cmd.args(["-hwaccel", &hw_decode]);
                 }

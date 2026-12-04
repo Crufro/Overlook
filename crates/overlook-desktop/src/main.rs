@@ -182,6 +182,51 @@ impl OverlookApp {
         self.banner = Some((msg.into(), color, Instant::now()));
     }
 
+    fn camera_display_name(&self, cam_id: &str) -> String {
+        self.config
+            .cameras
+            .iter()
+            .find(|c| c.id == cam_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| cam_id.to_string())
+    }
+
+    /// Plays a recorded clip in the OS media player without ever failing on active-write file locks.
+    /// If the clip is actively being written by FFmpeg (`end_time.is_none()`), copies a read-shared
+    /// fMP4 snapshot to a temp file so the OS player opens it immediately with zero lock conflict.
+    fn play_recording_segment(&mut self, seg: &RecordingSegment) {
+        let src = PathBuf::from(&seg.file_path);
+        if !src.exists() {
+            self.set_banner("Recording file not found on disk", WARN_AMBER);
+            return;
+        }
+        let file_len = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        if file_len == 0 {
+            self.set_banner("Recording just started — wait a moment and try again", WARN_AMBER);
+            return;
+        }
+
+        if seg.end_time.is_none() {
+            let tmp_name = format!(
+                "overlook_preview_{}_{}.mp4",
+                seg.camera_id,
+                &seg.id.to_string()[..8]
+            );
+            let tmp_path = std::env::temp_dir().join(tmp_name);
+            match copy_shared_file(&src, &tmp_path) {
+                Ok(_) => {
+                    open_path_in_os(&tmp_path.to_string_lossy());
+                    self.set_banner("Opened live recording snapshot", ACCENT_BRIGHT);
+                }
+                Err(err) => {
+                    self.set_banner(format!("Could not open active clip: {err}"), ERR_ROSE);
+                }
+            }
+        } else {
+            open_path_in_os(&src.to_string_lossy());
+        }
+    }
+
     fn persist_config(&mut self) {
         if let Err(err) = self.config.save(&self.engine.config_path) {
             self.set_banner(format!("Save failed: {err}"), ERR_ROSE);
@@ -706,7 +751,7 @@ impl eframe::App for OverlookApp {
                         self.selected_cam_id = Some(ev.camera_id.clone());
                     }
                     if let Some(seg) = res.clicked_segment {
-                        open_path_in_os(&seg.file_path);
+                        self.play_recording_segment(&seg);
                     }
                 });
         }
@@ -762,6 +807,10 @@ impl eframe::App for OverlookApp {
         if self.pending_protected.is_some() {
             self.draw_pin_modal(ctx);
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.engine.shutdown();
     }
 }
 
@@ -1002,6 +1051,7 @@ impl OverlookApp {
                 self.config.layout.spotlight_ratio = 0.65;
                 layout_changed = true;
             } else if dx.abs() > 0.01 && wall_rect.width() > 1.0 {
+                self.dragging_cam_idx = None;
                 self.config.layout.spotlight_ratio =
                     (self.config.layout.spotlight_ratio + dx / wall_rect.width()).clamp(0.25, 0.82);
             }
@@ -1022,6 +1072,7 @@ impl OverlookApp {
                     self.config.layout.row_weights.clear();
                     layout_changed = true;
                 } else if dy.abs() > 0.01 && wall_rect.height() > 1.0 {
+                    self.dragging_cam_idx = None;
                     adjust_adjacent_weights(&mut row_w, i, dy / wall_rect.height(), 0.12);
                     self.config.layout.row_weights = row_w.clone();
                 }
@@ -1087,6 +1138,7 @@ impl OverlookApp {
                     self.config.layout.col_weights.clear();
                     layout_changed = true;
                 } else if dx.abs() > 0.01 && wall_rect.width() > 1.0 {
+                    self.dragging_cam_idx = None;
                     adjust_adjacent_weights(&mut col_w, c, dx / wall_rect.width(), 0.14);
                     self.config.layout.col_weights = col_w.clone();
                 }
@@ -1108,6 +1160,7 @@ impl OverlookApp {
                     self.config.layout.row_weights.clear();
                     layout_changed = true;
                 } else if dy.abs() > 0.01 && wall_rect.height() > 1.0 {
+                    self.dragging_cam_idx = None;
                     adjust_adjacent_weights(&mut row_w, r, dy / wall_rect.height(), 0.14);
                     self.config.layout.row_weights = row_w.clone();
                 }
@@ -1658,10 +1711,8 @@ impl OverlookApp {
                     cols[1].horizontal(|ui| {
                         ui.label(RichText::new("Password").size(11.5).color(TEXT_SECONDARY));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button(if self.show_password { "Hide" } else { "Show" })
-                                .clicked()
-                            {
+                            let lbl = if self.show_password { "Hide" } else { "Show" };
+                            if btn_action(ui, lbl, None).clicked() {
                                 self.show_password = !self.show_password;
                             }
                         });
@@ -2184,7 +2235,7 @@ impl OverlookApp {
                                         );
                                     }
                                 }
-                                if ui.small_button("+ Save Pos").clicked() {
+                                if btn_action(ui, "+ Save Pos", None).clicked() {
                                     save_preset = true;
                                 }
                             });
@@ -2223,7 +2274,7 @@ impl OverlookApp {
                 if draw_close_icon_button(ui) {
                     self.show_discovery_panel = false;
                 }
-                if !scan.scanning && ui.small_button("Rescan").clicked() {
+                if !scan.scanning && btn_action(ui, "Rescan", None).clicked() {
                     self.engine.start_network_scan();
                 }
             });
@@ -2311,12 +2362,17 @@ impl OverlookApp {
                     ui.spacing_mut().item_spacing.x = 10.0;
 
                     ui.label(RichText::new("Camera").size(11.5).color(TEXT_MUTED));
+                    let selected_cam_label = if self.filter_camera == "all" {
+                        "All Cameras".to_string()
+                    } else {
+                        self.camera_display_name(&self.filter_camera)
+                    };
                     egui::ComboBox::from_id_salt("ev_cam")
-                        .selected_text(&self.filter_camera)
-                        .width(126.0)
+                        .selected_text(&selected_cam_label)
+                        .width(136.0)
                         .show_ui(ui, |ui| {
                             if ui
-                                .selectable_value(&mut self.filter_camera, "all".into(), "all")
+                                .selectable_value(&mut self.filter_camera, "all".into(), "All Cameras")
                                 .clicked()
                             {
                                 filters_changed = true;
@@ -2454,6 +2510,7 @@ impl OverlookApp {
                                 }
 
                                 ui.vertical(|ui| {
+                                    let ev_cam_name = self.camera_display_name(&ev.camera_id);
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(ev.label.to_uppercase())
@@ -2462,7 +2519,7 @@ impl OverlookApp {
                                                 .color(ACCENT_BRIGHT),
                                         );
                                         ui.label(
-                                            RichText::new(&ev.camera_id)
+                                            RichText::new(&ev_cam_name)
                                                 .strong()
                                                 .color(TEXT_PRIMARY),
                                         );
@@ -2477,8 +2534,14 @@ impl OverlookApp {
                                         .size(11.0)
                                         .color(TEXT_SECONDARY),
                                     );
-                                    if ui.small_button("Jump on Timeline").clicked() {
+                                    if btn_action(ui, "Jump on Timeline", None).clicked() {
                                         self.playhead = ev.timestamp;
+                                        let age_hours = (Utc::now() - ev.timestamp).num_hours();
+                                        if age_hours >= 24 {
+                                            self.timeline_zoom = TimelineZoom::SevenDays;
+                                        } else if age_hours >= 6 && self.timeline_zoom != TimelineZoom::SevenDays {
+                                            self.timeline_zoom = TimelineZoom::OneDay;
+                                        }
                                     }
                                 });
                             });
@@ -2572,6 +2635,7 @@ impl OverlookApp {
 
             let segs_snapshot = self.segments.clone();
             let mut single_lock_toggle: Option<(uuid::Uuid, bool)> = None;
+            let mut play_segment: Option<RecordingSegment> = None;
             egui::ScrollArea::vertical()
                 .id_salt("seg_scroll")
                 .show(&mut cols[1], |ui| {
@@ -2581,6 +2645,20 @@ impl OverlookApp {
                     }
                     for seg in &segs_snapshot {
                         let local_ts: DateTime<Local> = seg.start_time.into();
+                        let cam_display = self.camera_display_name(&seg.camera_id);
+                        let is_active = seg.end_time.is_none();
+                        let display_secs = if is_active {
+                            (Utc::now() - seg.start_time).num_seconds().max(0)
+                        } else {
+                            seg.duration_ms / 1000
+                        };
+                        let display_bytes = if is_active || seg.size_bytes == 0 {
+                            std::fs::metadata(&seg.file_path)
+                                .map(|m| m.len() as i64)
+                                .unwrap_or(seg.size_bytes)
+                        } else {
+                            seg.size_bytes
+                        };
                         let mut is_sel = self.selected_segments.contains(&seg.id);
                         card_frame().show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -2596,15 +2674,24 @@ impl OverlookApp {
                                 ui.vertical(|ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(&seg.camera_id)
+                                            RichText::new(&cam_display)
                                                 .strong()
                                                 .color(TEXT_PRIMARY),
                                         );
-                                        ui.label(
-                                            RichText::new(seg.tier.to_uppercase())
-                                                .size(10.0)
-                                                .color(TEXT_MUTED),
-                                        );
+                                        if is_active {
+                                            ui.label(
+                                                RichText::new("RECORDING")
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(ERR_ROSE),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new(seg.tier.to_uppercase())
+                                                    .size(10.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
                                         if seg.locked {
                                             ui.label(
                                                 RichText::new("LOCKED")
@@ -2618,8 +2705,8 @@ impl OverlookApp {
                                         RichText::new(format!(
                                             "{}  |  {}s  |  {:.1} MB",
                                             local_ts.format("%Y-%m-%d %H:%M:%S"),
-                                            seg.duration_ms / 1000,
-                                            seg.size_bytes as f64 / 1_048_576.0
+                                            display_secs,
+                                            display_bytes as f64 / 1_048_576.0
                                         ))
                                         .monospace()
                                         .size(11.0)
@@ -2631,11 +2718,19 @@ impl OverlookApp {
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         let lock_lbl = if seg.locked { "Unlock" } else { "Lock" };
-                                        if ui.small_button(lock_lbl).clicked() {
+                                        if btn_toggle(
+                                            ui,
+                                            lock_lbl,
+                                            seg.locked,
+                                            Some(WARN_AMBER),
+                                            None,
+                                        )
+                                        .clicked()
+                                        {
                                             single_lock_toggle = Some((seg.id, !seg.locked));
                                         }
-                                        if ui.small_button("Play").clicked() {
-                                            open_path_in_os(&seg.file_path);
+                                        if btn_action(ui, "Play", None).clicked() {
+                                            play_segment = Some(seg.clone());
                                         }
                                     },
                                 );
@@ -2643,6 +2738,9 @@ impl OverlookApp {
                         });
                     }
                 });
+            if let Some(seg) = play_segment {
+                self.play_recording_segment(&seg);
+            }
             if let Some((id, target_locked)) = single_lock_toggle {
                 if target_locked {
                     let _ = self.engine.db.set_segment_locked(id, true);
@@ -2705,7 +2803,7 @@ impl OverlookApp {
                             self.config.storage.hot_dir = PathBuf::from(&hot);
                             changed = true;
                         }
-                        if ui.small_button("Open").clicked() {
+                        if btn_launch(ui, "Open").clicked() {
                             let _ = std::fs::create_dir_all(&self.config.storage.hot_dir);
                             open_path_in_os(&hot);
                         }
@@ -2733,13 +2831,12 @@ impl OverlookApp {
                             };
                             changed = true;
                         }
-                        if ui
-                            .add_enabled(!cold.trim().is_empty(), egui::Button::new("Open").small())
-                            .clicked()
-                        {
-                            let _ = std::fs::create_dir_all(&cold);
-                            open_path_in_os(&cold);
-                        }
+                        ui.add_enabled_ui(!cold.trim().is_empty(), |ui| {
+                            if btn_launch(ui, "Open").clicked() {
+                                let _ = std::fs::create_dir_all(&cold);
+                                open_path_in_os(&cold);
+                            }
+                        });
                         ui.end_row();
 
                         ui.label(RichText::new("Alerts / Thumbnails").color(TEXT_SECONDARY));
@@ -2752,7 +2849,7 @@ impl OverlookApp {
                             self.config.storage.alerts_dir = PathBuf::from(&alerts_dir);
                             changed = true;
                         }
-                        if ui.small_button("Open").clicked() {
+                        if btn_launch(ui, "Open").clicked() {
                             let _ = std::fs::create_dir_all(&self.config.storage.alerts_dir);
                             open_path_in_os(&alerts_dir);
                         }
@@ -3298,23 +3395,18 @@ impl OverlookApp {
             ui.set_max_width(820.0);
             ui.spacing_mut().item_spacing.y = 10.0;
             for (i, prov) in self.config.providers.iter_mut().enumerate() {
+                let prov_snapshot = prov.clone();
                 card_frame().show(ui, |ui| match prov {
                     ProviderConfig::Webhook { name, enabled, url, .. } => {
                         ui.horizontal(|ui| {
                             changed |= ui.checkbox(enabled, "").changed();
                             changed |= ui.text_edit_singleline(name).changed();
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Remove").clicked() {
+                                if btn_danger(ui, "Remove", false, None).clicked() {
                                     remove_idx = Some(i);
                                 }
-                                if ui.small_button("Test").clicked() {
-                                    test_provider = Some(ProviderConfig::Webhook {
-                                        id: String::new(),
-                                        name: name.clone(),
-                                        enabled: true,
-                                        url: url.clone(),
-                                        secret: None,
-                                    });
+                                if btn_action(ui, "Test", None).clicked() {
+                                    test_provider = Some(prov_snapshot.clone());
                                 }
                             });
                         });
@@ -3328,8 +3420,11 @@ impl OverlookApp {
                             changed |= ui.checkbox(enabled, "").changed();
                             changed |= ui.text_edit_singleline(name).changed();
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Remove").clicked() {
+                                if btn_danger(ui, "Remove", false, None).clicked() {
                                     remove_idx = Some(i);
+                                }
+                                if btn_action(ui, "Test", None).clicked() {
+                                    test_provider = Some(prov_snapshot.clone());
                                 }
                             });
                         });
@@ -3344,8 +3439,11 @@ impl OverlookApp {
                             changed |= ui.checkbox(enabled, "").changed();
                             changed |= ui.text_edit_singleline(name).changed();
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Remove").clicked() {
+                                if btn_danger(ui, "Remove", false, None).clicked() {
                                     remove_idx = Some(i);
+                                }
+                                if btn_action(ui, "Test", None).clicked() {
+                                    test_provider = Some(prov_snapshot.clone());
                                 }
                             });
                         });
@@ -3362,8 +3460,11 @@ impl OverlookApp {
                             changed |= ui.checkbox(enabled, "").changed();
                             changed |= ui.text_edit_singleline(name).changed();
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Remove").clicked() {
+                                if btn_danger(ui, "Remove", false, None).clicked() {
                                     remove_idx = Some(i);
+                                }
+                                if btn_action(ui, "Test", None).clicked() {
+                                    test_provider = Some(prov_snapshot.clone());
                                 }
                             });
                         });
@@ -3378,7 +3479,7 @@ impl OverlookApp {
                     _ => {
                         ui.horizontal(|ui| {
                             ui.label(format!("{prov:?}"));
-                            if ui.small_button("Remove").clicked() {
+                            if btn_danger(ui, "Remove", false, None).clicked() {
                                 remove_idx = Some(i);
                             }
                         });
@@ -3800,11 +3901,29 @@ fn extract_host(rtsp_url: &str) -> Option<&str> {
     host_only.split(':').next()
 }
 
+/// Copies a file using shared-read access so actively-written fMP4 recordings can be
+/// snapshotted for instant playback on Windows without "used by another process" errors.
+fn copy_shared_file(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<u64> {
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::File::create(dst)?;
+    std::io::copy(&mut reader, &mut writer)
+}
+
 fn open_path_in_os(path: &str) {
     #[cfg(windows)]
     {
+        let resolved = if path.starts_with("http://") || path.starts_with("https://") {
+            path.to_string()
+        } else {
+            let p = PathBuf::from(path);
+            let abs = std::fs::canonicalize(&p)
+                .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(&p)))
+                .unwrap_or(p);
+            let s = abs.to_string_lossy();
+            s.strip_prefix(r"\\?\").unwrap_or(&s).replace('/', "\\")
+        };
         let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", path])
+            .args(["/C", "start", "", &resolved])
             .spawn();
     }
     #[cfg(target_os = "macos")]

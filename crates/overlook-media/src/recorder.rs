@@ -124,7 +124,8 @@ impl ActiveSegment {
             _ => "h264",
         };
 
-        let mut child = Command::new(overlook_core::resolve_ffmpeg_bin())
+        let mut cmd = Command::new(overlook_core::resolve_ffmpeg_bin());
+        cmd.kill_on_drop(true)
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -143,8 +144,10 @@ impl ActiveSegment {
             .arg(&path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = cmd.spawn()?;
 
         let stdin = child.stdin.take().expect("piped stdin");
 

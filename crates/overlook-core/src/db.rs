@@ -133,6 +133,46 @@ impl Database {
         Ok(())
     }
 
+    /// Reconciles any `end_time IS NULL` segments left open from a previous unclean shutdown:
+    /// updates their `size_bytes` and `end_time` from disk metadata, or drops empty 0-byte stubs.
+    pub fn reconcile_orphaned_segments(&self) -> Result<usize> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, file_path, start_time FROM segments WHERE end_time IS NULL",
+        )?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let mut fixed = 0usize;
+        for (id_s, file_path, start_s) in rows {
+            let meta = std::fs::metadata(&file_path).ok();
+            let size = meta.as_ref().map(|m| m.len() as i64).unwrap_or(0);
+            if size == 0 {
+                let _ = std::fs::remove_file(&file_path);
+                let _ = conn.execute("DELETE FROM segments WHERE id = ?1", params![id_s]);
+                fixed += 1;
+                continue;
+            }
+            let start_dt = DateTime::parse_from_rfc3339(&start_s)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let end_dt = meta
+                .and_then(|m| m.modified().ok())
+                .map(DateTime::<Utc>::from)
+                .unwrap_or_else(Utc::now)
+                .max(start_dt);
+            let dur_ms = (end_dt - start_dt).num_milliseconds().max(1000);
+            let _ = conn.execute(
+                "UPDATE segments SET end_time = ?2, duration_ms = ?3, size_bytes = ?4 WHERE id = ?1",
+                params![id_s, end_dt.to_rfc3339(), dur_ms, size],
+            );
+            fixed += 1;
+        }
+        Ok(fixed)
+    }
+
     pub fn move_segment_tier(&self, id: Uuid, new_tier: &str, new_path: &str) -> Result<()> {
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.execute(
