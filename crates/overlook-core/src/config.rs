@@ -81,12 +81,15 @@ impl Default for LayoutMode {
 pub struct LayoutConfig {
     #[serde(default)]
     pub mode: LayoutMode,
-    /// Primary spotlight width ratio (0.50..=0.78)
+    /// Primary spotlight width ratio (0.25..=0.82)
     #[serde(default = "default_spotlight_ratio")]
     pub spotlight_ratio: f32,
-    /// Spacing between camera tiles in pixels (4.0..=20.0)
-    #[serde(default = "default_tile_gap")]
-    pub tile_gap: f32,
+    /// Relative column width weights for resizable flush grid columns
+    #[serde(default)]
+    pub col_weights: Vec<f32>,
+    /// Relative row height weights for resizable flush rows / spotlight side stack
+    #[serde(default)]
+    pub row_weights: Vec<f32>,
     /// Show resolution, codec, FPS, and bitrate in tile HUD
     #[serde(default = "default_true")]
     pub show_hud_stats: bool,
@@ -99,16 +102,13 @@ fn default_spotlight_ratio() -> f32 {
     0.65
 }
 
-fn default_tile_gap() -> f32 {
-    10.0
-}
-
 impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
             mode: LayoutMode::Auto,
             spotlight_ratio: default_spotlight_ratio(),
-            tile_gap: default_tile_gap(),
+            col_weights: Vec::new(),
+            row_weights: Vec::new(),
             show_hud_stats: true,
             auto_hide_headers: false,
         }

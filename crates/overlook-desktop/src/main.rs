@@ -643,27 +643,6 @@ impl eframe::App for OverlookApp {
                             }
                         }
 
-                        // Profile selector
-                        egui::ComboBox::from_id_salt("profile_select")
-                            .selected_text(&self.config.active_profile)
-                            .width(80.0)
-                            .show_ui(ui, |ui| {
-                                let names: Vec<String> =
-                                    self.config.profiles.iter().map(|p| p.name.clone()).collect();
-                                for name in names {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.config.active_profile,
-                                            name.clone(),
-                                            name,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.persist_config();
-                                    }
-                                }
-                            });
-
                         // Global Armed / Disarmed Shield (semantic toggle)
                         let armed = self.engine.is_armed();
                         if btn_toggle(
@@ -758,9 +737,16 @@ impl eframe::App for OverlookApp {
                 .show(ctx, |ui| self.draw_discovery_panel(ui));
         }
 
-        // Main Center Workspace
+        // Main Center Workspace (flush edge-to-edge on Live DVR wall; padded on Events/Settings)
+        let live_flush = self.active_tab == MainTab::Live
+            && !self.config.cameras.is_empty()
+            && self.enlarged_cam.is_none();
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(14)))
+            .frame(Frame::new().fill(BG_CANVAS).inner_margin(if live_flush {
+                Margin::ZERO
+            } else {
+                Margin::same(14)
+            }))
             .show(ctx, |ui| match self.active_tab {
                 MainTab::Live => self.draw_live_wall(ui),
                 MainTab::Events => self.draw_events_view(ctx, ui),
@@ -937,12 +923,13 @@ impl OverlookApp {
             }
         }
 
-        // Adaptive / Spotlight / Equal Layout driven by persisted `config.layout`
+        // Flush, Resizable Adaptive / Spotlight / Equal DVR Wall driven by persisted `config.layout`
         let cams = self.config.cameras.clone();
         let n = cams.len();
-        let spacing = self.config.layout.tile_gap.clamp(4.0, 20.0);
-        let avail = ui.available_size();
+        let wall_rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(wall_rect, Sense::hover());
         self.drop_target_idx = None;
+        let mut layout_changed = false;
 
         let use_spotlight = match self.config.layout.mode {
             LayoutMode::Spotlight => n >= 2,
@@ -951,72 +938,187 @@ impl OverlookApp {
         };
 
         if n == 1 {
-            if let Some(act) = self.draw_camera_tile(ui, &cams[0], 0, avail, false) {
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(wall_rect));
+            if let Some(act) =
+                self.draw_camera_tile(&mut child, &cams[0], 0, wall_rect.size(), false)
+            {
                 pending_action = Some(act);
             }
         } else if use_spotlight {
-            // Primary spotlight on left + stacked/scrolled secondary feeds on right
-            let ratio = self.config.layout.spotlight_ratio.clamp(0.50, 0.78);
-            let left_w = (avail.x - spacing) * ratio;
-            let right_w = (avail.x - spacing - left_w).max(180.0);
-            let side_count = n - 1;
-            let side_h = ((avail.y - spacing * (side_count as f32 - 1.0)) / side_count as f32)
-                .max(150.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::splat(spacing);
+            // Flush Spotlight on left + resizable stacked secondary feeds on right
+            let ratio = self.config.layout.spotlight_ratio.clamp(0.25, 0.82);
+            let left_w = (wall_rect.width() * ratio).round();
+            let right_w = (wall_rect.width() - left_w).max(120.0);
+
+            let left_rect = Rect::from_min_size(wall_rect.min, Vec2::new(left_w, wall_rect.height()));
+            {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
                 if let Some(act) =
-                    self.draw_camera_tile(ui, &cams[0], 0, Vec2::new(left_w, avail.y), false)
+                    self.draw_camera_tile(&mut child, &cams[0], 0, left_rect.size(), false)
                 {
                     pending_action = Some(act);
                 }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::splat(spacing);
-                    egui::ScrollArea::vertical()
-                        .id_salt("spotlight_side_scroll")
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing = Vec2::splat(spacing);
-                            for (i, cam) in cams.iter().enumerate().skip(1) {
-                                if let Some(act) = self.draw_camera_tile(
-                                    ui,
-                                    cam,
-                                    i,
-                                    Vec2::new(right_w, side_h),
-                                    false,
-                                ) {
-                                    pending_action = Some(act);
-                                }
-                            }
-                        });
-                });
-            });
+            }
+
+            let side_count = n - 1;
+            let mut row_w = normalize_weights(&self.config.layout.row_weights, side_count);
+            let mut y_cursor = wall_rect.top();
+            let mut row_seams = Vec::with_capacity(side_count.saturating_sub(1));
+
+            for (row_idx, cam) in cams.iter().enumerate().skip(1) {
+                let i = row_idx - 1;
+                let h = if i + 1 == side_count {
+                    (wall_rect.bottom() - y_cursor).max(40.0)
+                } else {
+                    (wall_rect.height() * row_w[i]).round().max(40.0)
+                };
+                let tile_rect = Rect::from_min_size(
+                    Pos2::new(wall_rect.left() + left_w, y_cursor),
+                    Vec2::new(right_w, h),
+                );
+                {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(tile_rect));
+                    if let Some(act) =
+                        self.draw_camera_tile(&mut child, cam, row_idx, tile_rect.size(), false)
+                    {
+                        pending_action = Some(act);
+                    }
+                }
+                y_cursor += h;
+                if i + 1 < side_count {
+                    row_seams.push((i, y_cursor));
+                }
+            }
+
+            // Draggable vertical splitter between spotlight and right stack
+            let (dx, v_done, v_reset) = draw_v_splitter(
+                ui,
+                wall_rect.left() + left_w,
+                wall_rect.top(),
+                wall_rect.bottom(),
+                ui.id().with("spotlight_v_split"),
+            );
+            if v_reset {
+                self.config.layout.spotlight_ratio = 0.65;
+                layout_changed = true;
+            } else if dx.abs() > 0.01 && wall_rect.width() > 1.0 {
+                self.config.layout.spotlight_ratio =
+                    (self.config.layout.spotlight_ratio + dx / wall_rect.width()).clamp(0.25, 0.82);
+            }
+            if v_done {
+                layout_changed = true;
+            }
+
+            // Draggable horizontal splitters between stacked right-hand cameras
+            for (i, seam_y) in row_seams {
+                let (dy, h_done, h_reset) = draw_h_splitter(
+                    ui,
+                    wall_rect.left() + left_w,
+                    wall_rect.right(),
+                    seam_y,
+                    ui.id().with(("spotlight_h_split", i)),
+                );
+                if h_reset {
+                    self.config.layout.row_weights.clear();
+                    layout_changed = true;
+                } else if dy.abs() > 0.01 && wall_rect.height() > 1.0 {
+                    adjust_adjacent_weights(&mut row_w, i, dy / wall_rect.height(), 0.12);
+                    self.config.layout.row_weights = row_w.clone();
+                }
+                if h_done {
+                    layout_changed = true;
+                }
+            }
         } else {
+            // Flush resizable multi-column / multi-row grid
             let cols = if n == 2 || n == 4 { 2 } else { 3 };
             let rows = (n + cols - 1) / cols;
-            let tile_w = ((avail.x - spacing * (cols as f32 - 1.0)) / cols as f32).max(220.0);
-            let ideal_h = ((avail.y - spacing * (rows as f32 - 1.0)) / rows as f32)
-                .clamp(180.0, tile_w * 9.0 / 16.0);
+            let mut col_w = normalize_weights(&self.config.layout.col_weights, cols);
+            let mut row_w = normalize_weights(&self.config.layout.row_weights, rows);
 
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                egui::Grid::new("adaptive_masonry")
-                    .num_columns(cols)
-                    .spacing([spacing, spacing])
-                    .show(ui, |ui| {
-                        for (idx, cam) in cams.iter().enumerate() {
-                            if let Some(act) = self.draw_camera_tile(
-                                ui,
-                                cam,
-                                idx,
-                                Vec2::new(tile_w, ideal_h),
-                                false,
-                            ) {
-                                pending_action = Some(act);
-                            }
-                            if (idx + 1) % cols == 0 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-            });
+            // Compute exact flush column X boundaries & row Y boundaries
+            let mut col_xs = Vec::with_capacity(cols + 1);
+            col_xs.push(wall_rect.left());
+            for c in 0..cols {
+                let next_x = if c + 1 == cols {
+                    wall_rect.right()
+                } else {
+                    col_xs[c] + (wall_rect.width() * col_w[c]).round()
+                };
+                col_xs.push(next_x);
+            }
+
+            let mut row_ys = Vec::with_capacity(rows + 1);
+            row_ys.push(wall_rect.top());
+            for r in 0..rows {
+                let next_y = if r + 1 == rows {
+                    wall_rect.bottom()
+                } else {
+                    row_ys[r] + (wall_rect.height() * row_w[r]).round()
+                };
+                row_ys.push(next_y);
+            }
+
+            for (idx, cam) in cams.iter().enumerate() {
+                let c = idx % cols;
+                let r = idx / cols;
+                let tile_rect = Rect::from_min_max(
+                    Pos2::new(col_xs[c], row_ys[r]),
+                    Pos2::new(col_xs[c + 1], row_ys[r + 1]),
+                );
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(tile_rect));
+                if let Some(act) =
+                    self.draw_camera_tile(&mut child, cam, idx, tile_rect.size(), false)
+                {
+                    pending_action = Some(act);
+                }
+            }
+
+            // Draggable vertical column splitters
+            for c in 0..cols.saturating_sub(1) {
+                let (dx, v_done, v_reset) = draw_v_splitter(
+                    ui,
+                    col_xs[c + 1],
+                    wall_rect.top(),
+                    wall_rect.bottom(),
+                    ui.id().with(("grid_v_split", c)),
+                );
+                if v_reset {
+                    self.config.layout.col_weights.clear();
+                    layout_changed = true;
+                } else if dx.abs() > 0.01 && wall_rect.width() > 1.0 {
+                    adjust_adjacent_weights(&mut col_w, c, dx / wall_rect.width(), 0.14);
+                    self.config.layout.col_weights = col_w.clone();
+                }
+                if v_done {
+                    layout_changed = true;
+                }
+            }
+
+            // Draggable horizontal row splitters
+            for r in 0..rows.saturating_sub(1) {
+                let (dy, h_done, h_reset) = draw_h_splitter(
+                    ui,
+                    wall_rect.left(),
+                    wall_rect.right(),
+                    row_ys[r + 1],
+                    ui.id().with(("grid_h_split", r)),
+                );
+                if h_reset {
+                    self.config.layout.row_weights.clear();
+                    layout_changed = true;
+                } else if dy.abs() > 0.01 && wall_rect.height() > 1.0 {
+                    adjust_adjacent_weights(&mut row_w, r, dy / wall_rect.height(), 0.14);
+                    self.config.layout.row_weights = row_w.clone();
+                }
+                if h_done {
+                    layout_changed = true;
+                }
+            }
+        }
+
+        if layout_changed {
+            self.persist_config();
         }
 
         // Render floating drag ghost pill & commit reorder on pointer release
@@ -1104,7 +1206,8 @@ impl OverlookApp {
         let last_error = tel.as_ref().and_then(|t| t.last_error.clone());
         let is_recording = self.recording_ids.contains(&cam.id);
 
-        painter.rect_filled(rect, 8.0, BG_CANVAS);
+        let tile_radius = if is_enlarged { 8.0 } else { 0.0 };
+        painter.rect_filled(rect, tile_radius, BG_CANVAS);
 
         // Always preserve aspect ratio — never squash or stretch video
         let src_aspect = tel
@@ -1388,9 +1491,13 @@ impl OverlookApp {
         let is_drag_source = self.dragging_cam_idx == Some(idx);
         let is_drop_target = self.drop_target_idx == Some(idx);
         if is_drag_source {
-            painter.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(12, 12, 14, 120));
+            painter.rect_filled(rect, tile_radius, Color32::from_rgba_unmultiplied(12, 12, 14, 120));
         } else if is_drop_target {
-            painter.rect_filled(rect, 8.0, Color32::from_rgba_unmultiplied(125, 170, 220, 32));
+            painter.rect_filled(
+                rect,
+                tile_radius,
+                Color32::from_rgba_unmultiplied(125, 170, 220, 32),
+            );
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -1400,6 +1507,12 @@ impl OverlookApp {
             );
         }
 
+        // Subtle animated light hover highlight on tile border
+        let hover_t = ui.ctx().animate_bool_with_time(
+            ui.id().with(("tile_hov", &cam.id)),
+            response.hovered() && !is_drag_source,
+            0.12,
+        );
         let (border_w, border_col) = if is_drop_target {
             (2.2_f32, ACCENT_BRIGHT)
         } else if self.selected_cam_id.as_deref() == Some(&cam.id) {
@@ -1408,12 +1521,15 @@ impl OverlookApp {
             (1.2_f32, Color32::from_rgba_unmultiplied(234, 179, 8, 140))
         } else if status == CameraStatus::Offline && cam.enabled {
             (1.2_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 110))
+        } else if hover_t > 0.01 {
+            let a = (41.0 + hover_t * 58.0).round() as u8;
+            (1.0_f32, Color32::from_rgb(a, a, a.saturating_add(8)))
         } else {
             (1.0_f32, BORDER_SUBTLE)
         };
         painter.rect_stroke(
             rect,
-            8.0,
+            tile_radius,
             Stroke::new(border_w, border_col),
             egui::StrokeKind::Inside,
         );
@@ -1828,7 +1944,7 @@ impl OverlookApp {
                             field_label(ui, "Spotlight Split");
                             let mut pct = (self.config.layout.spotlight_ratio * 100.0).round() as u32;
                             if ui
-                                .add(egui::Slider::new(&mut pct, 50..=78).suffix("%"))
+                                .add(egui::Slider::new(&mut pct, 25..=82).suffix("%"))
                                 .changed()
                             {
                                 self.config.layout.spotlight_ratio = pct as f32 / 100.0;
@@ -1836,16 +1952,16 @@ impl OverlookApp {
                             }
                         }
 
-                        field_label(ui, "Tile Spacing");
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.config.layout.tile_gap, 4.0..=20.0)
-                                    .fixed_decimals(0)
-                                    .suffix(" px"),
-                            )
-                            .changed()
+                        if !self.config.layout.col_weights.is_empty()
+                            || !self.config.layout.row_weights.is_empty()
+                            || (self.config.layout.spotlight_ratio - 0.65).abs() > 0.01
                         {
-                            changed = true;
+                            if btn_action(ui, "Reset Split Sizes", Some(Vec2::new(ui.available_width(), 26.0))).clicked() {
+                                self.config.layout.spotlight_ratio = 0.65;
+                                self.config.layout.col_weights.clear();
+                                self.config.layout.row_weights.clear();
+                                changed = true;
+                            }
                         }
 
                         ui.separator();
@@ -1864,7 +1980,7 @@ impl OverlookApp {
                             .changed();
 
                         ui.label(
-                            RichText::new("Drag any camera tile to reorder.")
+                            RichText::new("Drag tiles to reorder • Drag dividers to resize")
                                 .size(11.0)
                                 .color(TEXT_MUTED),
                         );
@@ -3289,14 +3405,109 @@ impl OverlookApp {
     }
 }
 
+fn normalize_weights(saved: &[f32], count: usize) -> Vec<f32> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if saved.len() == count {
+        let sum: f32 = saved.iter().copied().filter(|v| v.is_finite() && *v > 0.01).sum();
+        if sum > 0.01 {
+            return saved.iter().map(|v| (*v).max(0.05) / sum).collect();
+        }
+    }
+    vec![1.0 / count as f32; count]
+}
+
+fn adjust_adjacent_weights(weights: &mut [f32], idx: usize, delta: f32, min_share: f32) {
+    if idx + 1 >= weights.len() {
+        return;
+    }
+    let pair_sum = weights[idx] + weights[idx + 1];
+    let lo = min_share.min(pair_sum * 0.45);
+    let hi = (pair_sum - lo).max(lo);
+    let next_a = (weights[idx] + delta).clamp(lo, hi);
+    weights[idx] = next_a;
+    weights[idx + 1] = pair_sum - next_a;
+}
+
+/// Interactive vertical splitter overlaid on a flush seam between horizontal DVR panes.
+/// Returns `(drag_dx, drag_stopped, double_clicked)`.
+fn draw_v_splitter(
+    ui: &mut egui::Ui,
+    seam_x: f32,
+    y_top: f32,
+    y_bot: f32,
+    id: egui::Id,
+) -> (f32, bool, bool) {
+    let hit_rect = Rect::from_min_max(
+        Pos2::new(seam_x - 3.5, y_top),
+        Pos2::new(seam_x + 3.5, y_bot),
+    );
+    let resp = ui.interact(hit_rect, id, Sense::click_and_drag());
+    let active = resp.hovered() || resp.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let t = ui.ctx().animate_bool_with_time(id.with("hov"), active, 0.11);
+    if t > 0.005 {
+        let col = if resp.dragged() {
+            ACCENT_BRIGHT
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, (t * 140.0).round() as u8)
+        };
+        let bar = Rect::from_min_max(
+            Pos2::new(seam_x - 1.0, y_top),
+            Pos2::new(seam_x + 1.0, y_bot),
+        );
+        ui.painter().rect_filled(bar, 0.0, col);
+    }
+    let dx = if resp.dragged() { resp.drag_delta().x } else { 0.0 };
+    (dx, resp.drag_stopped(), resp.double_clicked())
+}
+
+/// Interactive horizontal splitter overlaid on a flush seam between stacked DVR panes.
+/// Returns `(drag_dy, drag_stopped, double_clicked)`.
+fn draw_h_splitter(
+    ui: &mut egui::Ui,
+    x_left: f32,
+    x_right: f32,
+    seam_y: f32,
+    id: egui::Id,
+) -> (f32, bool, bool) {
+    let hit_rect = Rect::from_min_max(
+        Pos2::new(x_left, seam_y - 3.5),
+        Pos2::new(x_right, seam_y + 3.5),
+    );
+    let resp = ui.interact(hit_rect, id, Sense::click_and_drag());
+    let active = resp.hovered() || resp.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    let t = ui.ctx().animate_bool_with_time(id.with("hov"), active, 0.11);
+    if t > 0.005 {
+        let col = if resp.dragged() {
+            ACCENT_BRIGHT
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, (t * 140.0).round() as u8)
+        };
+        let bar = Rect::from_min_max(
+            Pos2::new(x_left, seam_y - 1.0),
+            Pos2::new(x_right, seam_y + 1.0),
+        );
+        ui.painter().rect_filled(bar, 0.0, col);
+    }
+    let dy = if resp.dragged() { resp.drag_delta().y } else { 0.0 };
+    (dy, resp.drag_stopped(), resp.double_clicked())
+}
+
 #[cfg(windows)]
 fn draw_win_minimize_btn(ui: &mut egui::Ui) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 44.0), Sense::click());
-    let bg = if resp.hovered() {
-        Color32::from_rgb(33, 45, 64)
-    } else {
-        Color32::TRANSPARENT
-    };
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.11);
+    let bg = Color32::from_rgba_unmultiplied(255, 255, 255, (t * 22.0).round() as u8);
     let fg = if resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 0.0, bg);
@@ -3311,11 +3522,11 @@ fn draw_win_minimize_btn(ui: &mut egui::Ui) -> bool {
 #[cfg(windows)]
 fn draw_win_maximize_btn(ui: &mut egui::Ui, is_maximized: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 44.0), Sense::click());
-    let bg = if resp.hovered() {
-        Color32::from_rgb(33, 45, 64)
-    } else {
-        Color32::TRANSPARENT
-    };
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.11);
+    let bg = Color32::from_rgba_unmultiplied(255, 255, 255, (t * 22.0).round() as u8);
     let fg = if resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 0.0, bg);
@@ -3324,7 +3535,7 @@ fn draw_win_maximize_btn(ui: &mut egui::Ui, is_maximized: bool) -> bool {
         let back = Rect::from_center_size(Pos2::new(c.x + 1.5, c.y - 1.5), Vec2::splat(8.5));
         let front = Rect::from_center_size(Pos2::new(c.x - 1.5, c.y + 1.5), Vec2::splat(8.5));
         p.rect_stroke(back, 1.0, Stroke::new(1.2_f32, fg), egui::StrokeKind::Inside);
-        p.rect_filled(front, 1.0, if resp.hovered() { bg } else { BG_PANEL });
+        p.rect_filled(front, 1.0, BG_PANEL);
         p.rect_stroke(front, 1.0, Stroke::new(1.2_f32, fg), egui::StrokeKind::Inside);
     } else {
         let sq = Rect::from_center_size(c, Vec2::splat(10.0));
@@ -3337,11 +3548,11 @@ fn draw_win_maximize_btn(ui: &mut egui::Ui, is_maximized: bool) -> bool {
 #[cfg(windows)]
 fn draw_win_close_btn(ui: &mut egui::Ui) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(44.0, 44.0), Sense::click());
-    let bg = if resp.hovered() {
-        ERR_ROSE
-    } else {
-        Color32::TRANSPARENT
-    };
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.11);
+    let bg = Color32::from_rgba_unmultiplied(239, 68, 68, (t * 225.0).round() as u8);
     let fg = if resp.hovered() { Color32::WHITE } else { TEXT_SECONDARY };
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 0.0, bg);
@@ -3393,6 +3604,10 @@ fn handle_borderless_resize(ctx: &egui::Context) {
 /// Conventional circular Record / Stop button (crimson dot inside ring; square stop when recording).
 fn draw_conventional_record_btn(ui: &mut egui::Ui, is_recording: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.11);
     let p = ui.painter_at(rect);
     let c = rect.center();
     let ring_col = if is_recording {
@@ -3406,13 +3621,18 @@ fn draw_conventional_record_btn(ui: &mut egui::Ui, is_recording: bool) -> bool {
         c,
         14.0,
         if is_recording {
-            Color32::from_rgba_unmultiplied(239, 68, 68, 36)
-        } else if resp.hovered() {
-            BG_CARD
+            Color32::from_rgba_unmultiplied(239, 68, 68, (36.0 + t * 28.0).round() as u8)
         } else {
             BG_INPUT
         },
     );
+    if !is_recording && t > 0.005 {
+        p.circle_filled(
+            c,
+            14.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (t * 24.0).round() as u8),
+        );
+    }
     p.circle_stroke(c, 13.0, Stroke::new(1.6_f32, ring_col));
     if is_recording {
         let sq = Rect::from_center_size(c, Vec2::splat(9.5));
@@ -3428,14 +3648,14 @@ fn draw_conventional_record_btn(ui: &mut egui::Ui, is_recording: bool) -> bool {
     .clicked()
 }
 
-/// Crisp, standard geometric `X` close icon button with hover highlight & instant collapse.
+/// Crisp, standard geometric `X` close icon button with smooth light hover highlight.
 fn draw_close_icon_button(ui: &mut egui::Ui) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-    let bg = if resp.hovered() {
-        Color32::from_rgb(44, 44, 54)
-    } else {
-        Color32::TRANSPARENT
-    };
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let t = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.11);
+    let bg = Color32::from_rgba_unmultiplied(255, 255, 255, (t * 22.0).round() as u8);
     let fg = if resp.hovered() {
         TEXT_PRIMARY
     } else {

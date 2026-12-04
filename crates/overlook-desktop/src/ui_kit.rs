@@ -1,4 +1,4 @@
-use egui::{Button, Color32, CornerRadius, Response, RichText, Stroke, Ui, Vec2};
+use egui::{Button, Color32, CornerRadius, CursorIcon, Response, RichText, Stroke, StrokeKind, Ui, Vec2};
 
 pub const BG_CANVAS: Color32 = Color32::from_rgb(12, 12, 14);
 pub const BG_PANEL: Color32 = Color32::from_rgb(19, 19, 22);
@@ -15,16 +15,52 @@ pub const STATUS_OK: Color32 = Color32::from_rgb(52, 211, 153);
 pub const WARN_AMBER: Color32 = Color32::from_rgb(234, 179, 8);
 pub const ERR_ROSE: Color32 = Color32::from_rgb(239, 68, 68);
 
+/// Paints a smooth, subtle light hover sheen + crisp highlight rim over any button response.
+pub fn paint_hover_sheen(ui: &Ui, resp: &Response, radius: f32, light_surface: bool) {
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("hover_sheen"), resp.hovered(), 0.11);
+    if t > 0.005 {
+        let painter = ui.painter();
+        let fill_alpha = if light_surface {
+            (t * 42.0).round() as u8
+        } else {
+            (t * 20.0).round() as u8
+        };
+        let rim_alpha = if light_surface {
+            (t * 65.0).round() as u8
+        } else {
+            (t * 52.0).round() as u8
+        };
+        painter.rect_filled(
+            resp.rect,
+            radius,
+            Color32::from_rgba_unmultiplied(255, 255, 255, fill_alpha),
+        );
+        painter.rect_stroke(
+            resp.rect,
+            radius,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, rim_alpha)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
 /// 1. Primary Commit / Create Action (high-contrast neutral-light fill)
 pub fn btn_primary(ui: &mut Ui, label: &str, min_size: Option<Vec2>) -> Response {
     let b = Button::new(RichText::new(label).size(12.5).strong().color(BG_CANVAS))
         .fill(ACCENT)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(6));
-    match min_size {
+    let resp = match min_size {
         Some(sz) => ui.add_sized(sz, b),
         None => ui.add(b),
-    }
+    };
+    paint_hover_sheen(ui, &resp, 6.0, true);
+    resp
 }
 
 /// 2. Secondary Utility / Navigation / Open-Window Action
@@ -33,20 +69,24 @@ pub fn btn_action(ui: &mut Ui, label: &str, min_size: Option<Vec2>) -> Response 
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(6));
-    match min_size {
+    let resp = match min_size {
         Some(sz) => ui.add_sized(sz, b),
         None => ui.add(b),
-    }
+    };
+    paint_hover_sheen(ui, &resp, 6.0, false);
+    resp
 }
 
 /// 2b. External Window / Launch Action (subtle steel-blue text dash)
 pub fn btn_launch(ui: &mut Ui, label: &str) -> Response {
-    ui.add(
+    let resp = ui.add(
         Button::new(RichText::new(label).size(12.0).color(ACCENT_BRIGHT))
             .fill(BG_CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
             .corner_radius(CornerRadius::same(6)),
-    )
+    );
+    paint_hover_sheen(ui, &resp, 6.0, false);
+    resp
 }
 
 /// 3. Stateful Toggle / Tab / Segmented Control Pill
@@ -73,15 +113,17 @@ pub fn btn_toggle(
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(6));
-    match min_size {
+    let resp = match min_size {
         Some(sz) => ui.add_sized(sz, b),
         None => ui.add(b),
-    }
+    };
+    paint_hover_sheen(ui, &resp, 6.0, false);
+    resp
 }
 
 /// 3b. Compact borderless tab / segmented item (inside a segmented well or header nav)
 pub fn btn_segment(ui: &mut Ui, label: &str, active: bool) -> Response {
-    ui.add(
+    let resp = ui.add(
         Button::new(RichText::new(label).size(12.0).color(if active {
             TEXT_PRIMARY
         } else {
@@ -94,7 +136,9 @@ pub fn btn_segment(ui: &mut Ui, label: &str, active: bool) -> Response {
             Stroke::NONE
         })
         .corner_radius(CornerRadius::same(5)),
-    )
+    );
+    paint_hover_sheen(ui, &resp, 5.0, false);
+    resp
 }
 
 /// 4. Destructive Action (`solid = false` for initial trigger, `solid = true` for confirmation)
@@ -112,8 +156,10 @@ pub fn btn_danger(ui: &mut Ui, label: &str, solid: bool, min_size: Option<Vec2>)
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(6));
-    match min_size {
+    let resp = match min_size {
         Some(sz) => ui.add_sized(sz, b),
         None => ui.add(b),
-    }
+    };
+    paint_hover_sheen(ui, &resp, 6.0, solid);
+    resp
 }
