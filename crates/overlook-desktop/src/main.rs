@@ -55,6 +55,7 @@ enum CameraAction {
     ToggleAudio(String),
     TogglePtzHud,
     Snapshot(String),
+    Bookmark(String),
     Retry(String),
     ToggleEnabled(String),
     MoveEarlier(usize),
@@ -116,6 +117,11 @@ struct OverlookApp {
     // Transient status toast
     banner: Option<(String, Color32, Instant)>,
 
+    // Enlarged forensic digital zoom & pan + shortcuts modal
+    enlarged_zoom: f32,
+    enlarged_pan: Vec2,
+    show_shortcuts_modal: bool,
+
     // Optional automated screenshot capture (`OVERLOOK_SCREENSHOT_PATH`)
     screenshot_path: Option<PathBuf>,
     started_at: Instant,
@@ -170,6 +176,9 @@ impl OverlookApp {
             new_pin_draft: String::new(),
             confirm_pin_draft: String::new(),
             banner: None,
+            enlarged_zoom: 1.0,
+            enlarged_pan: Vec2::ZERO,
+            show_shortcuts_modal: false,
             screenshot_path: std::env::var_os("OVERLOOK_SCREENSHOT_PATH").map(PathBuf::from),
             started_at: Instant::now(),
             screenshot_requested: false,
@@ -423,10 +432,14 @@ impl OverlookApp {
             CameraAction::Enlarge(id) => {
                 self.enlarged_cam = Some(id.clone());
                 self.selected_cam_id = Some(id);
+                self.enlarged_zoom = 1.0;
+                self.enlarged_pan = Vec2::ZERO;
             }
             CameraAction::ExitEnlarge => {
                 self.enlarged_cam = None;
                 self.zone_edit_mode = false;
+                self.enlarged_zoom = 1.0;
+                self.enlarged_pan = Vec2::ZERO;
             }
             CameraAction::OpenSettings(id) => {
                 if let Some(cam) = self.config.cameras.iter().find(|c| c.id == id).cloned() {
@@ -474,6 +487,38 @@ impl OverlookApp {
                 ),
                 Err(e) => self.set_banner(format!("Snapshot failed: {e}"), WARN_AMBER),
             },
+            CameraAction::Bookmark(id) => {
+                let thumb = self
+                    .engine
+                    .take_snapshot(&id)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned());
+                // Protect the latest recording segment for this camera from auto-pruning
+                let locked_seg_id = self
+                    .segments
+                    .iter()
+                    .find(|s| s.camera_id == id)
+                    .map(|s| s.id);
+                if let Some(seg_id) = locked_seg_id {
+                    let _ = self.engine.db.set_segment_locked(seg_id, true);
+                }
+                let ev = DetectionEvent {
+                    id: uuid::Uuid::new_v4(),
+                    camera_id: id.clone(),
+                    timestamp: Utc::now(),
+                    duration_ms: 0,
+                    label: "bookmark".to_string(),
+                    confidence: 1.0,
+                    zone_id: None,
+                    thumbnail_path: thumb,
+                    clip_segment_id: locked_seg_id,
+                    boxes: Vec::new(),
+                };
+                let _ = self.engine.db.insert_event(&ev);
+                self.refresh_db_views();
+                let name = self.camera_display_name(&id);
+                self.set_banner(format!("Bookmarked & locked clip on {name}"), WARN_AMBER);
+            }
             CameraAction::Retry(id) => {
                 if let Some(cam) = self.config.cameras.iter().find(|c| c.id == id).cloned() {
                     self.engine.start_camera(cam);
@@ -536,6 +581,7 @@ impl eframe::App for OverlookApp {
             return;
         }
 
+        self.handle_keyboard_shortcuts(ctx);
         self.poll_live_state(ctx);
         if self.active_tab == MainTab::Live || self.show_discovery_panel {
             ctx.request_repaint_after(Duration::from_millis(66));
@@ -740,12 +786,20 @@ impl eframe::App for OverlookApp {
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
                 )
                 .show(ctx, |ui| {
+                    let focus_cam = self
+                        .enlarged_cam
+                        .as_deref()
+                        .map(|id| (id.to_string(), self.camera_display_name(id)));
+                    let focus_ref = focus_cam
+                        .as_ref()
+                        .map(|(id, name)| (id.as_str(), name.as_str()));
                     let res = draw_timeline(
                         ui,
                         &mut self.timeline_zoom,
                         &mut self.playhead,
                         &self.segments,
                         &self.events,
+                        focus_ref,
                     );
                     if let Some(ev) = res.selected_event {
                         self.selected_cam_id = Some(ev.camera_id.clone());
@@ -806,6 +860,11 @@ impl eframe::App for OverlookApp {
         // Optional PIN verification modal for protected actions (unlock / bulk delete)
         if self.pending_protected.is_some() {
             self.draw_pin_modal(ctx);
+        }
+
+        // Compact Keyboard Shortcuts cheat sheet (`?`)
+        if self.show_shortcuts_modal {
+            self.draw_shortcuts_modal(ctx);
         }
     }
 
@@ -893,7 +952,10 @@ impl OverlookApp {
                 ui.add_space(8.0);
 
                 // Pixel-perfect bottom-centered control pill relative to the camera
-                let pill_w = if has_hw_controls { 392.0 } else { 308.0 };
+                let is_zoomed = self.enlarged_zoom > 1.01;
+                let pill_w = 392.0
+                    + if has_hw_controls { 84.0 } else { 0.0 }
+                    + if is_zoomed { 64.0 } else { 0.0 };
                 let left_pad = ((avail.x - pill_w) * 0.5).max(0.0);
                 ui.horizontal(|ui| {
                     ui.add_space(left_pad);
@@ -906,7 +968,7 @@ impl OverlookApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
 
-                                // Left of Record: Audio toggle & Snapshot action
+                                // Left of Record: Audio toggle, Snapshot & Bookmark
                                 let audio_on = cam.audio_enabled;
                                 if btn_toggle(
                                     ui,
@@ -925,6 +987,13 @@ impl OverlookApp {
                                     pending_action = Some(CameraAction::Snapshot(cam.id.clone()));
                                 }
 
+                                if btn_action(ui, "Bookmark", Some(Vec2::new(76.0, 28.0)))
+                                    .on_hover_text("Save snapshot, bookmark event & lock clip (B)")
+                                    .clicked()
+                                {
+                                    pending_action = Some(CameraAction::Bookmark(cam.id.clone()));
+                                }
+
                                 ui.add_space(4.0);
 
                                 // Dead-center conventional Record (red circle) / Stop (red square) button
@@ -935,7 +1004,22 @@ impl OverlookApp {
 
                                 ui.add_space(4.0);
 
-                                // Right of Record: Optional Controls toggle & Settings action
+                                // Right of Record: Zoom reset (when zoomed), optional Controls & Settings
+                                if is_zoomed
+                                    && btn_toggle(
+                                        ui,
+                                        &format!("{:.1}x", self.enlarged_zoom),
+                                        true,
+                                        Some(ACCENT_BRIGHT),
+                                        Some(Vec2::new(56.0, 28.0)),
+                                    )
+                                    .on_hover_text("Click or press 0 to reset digital zoom")
+                                    .clicked()
+                                {
+                                    self.enlarged_zoom = 1.0;
+                                    self.enlarged_pan = Vec2::ZERO;
+                                }
+
                                 if has_hw_controls
                                     && btn_toggle(
                                         ui,
@@ -1229,13 +1313,37 @@ impl OverlookApp {
         is_enlarged: bool,
     ) -> Option<CameraAction> {
         let mut action: Option<CameraAction> = None;
-        let sense = if is_enlarged || self.zone_edit_mode {
+        let sense = if self.zone_edit_mode {
             Sense::click()
         } else {
             Sense::click_and_drag()
         };
         let (rect, response) = ui.allocate_exact_size(size, sense);
         let painter = ui.painter_at(rect);
+
+        // Forensic digital zoom (scroll wheel) & smooth pan (drag) in Enlarged View
+        if is_enlarged && !self.zone_edit_mode {
+            if response.hovered() {
+                let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll_y.abs() > 0.5 {
+                    let factor = if scroll_y > 0.0 { 1.14 } else { 1.0 / 1.14 };
+                    self.enlarged_zoom = (self.enlarged_zoom * factor).clamp(1.0, 8.0);
+                    if self.enlarged_zoom <= 1.02 {
+                        self.enlarged_zoom = 1.0;
+                        self.enlarged_pan = Vec2::ZERO;
+                    }
+                }
+            }
+            if self.enlarged_zoom > 1.01 && response.dragged_by(egui::PointerButton::Primary) {
+                let d = response.drag_delta();
+                let max_pan = (1.0 - 1.0 / self.enlarged_zoom) * 0.5;
+                self.enlarged_pan.x = (self.enlarged_pan.x - d.x / rect.width().max(1.0) / self.enlarged_zoom)
+                    .clamp(-max_pan, max_pan);
+                self.enlarged_pan.y = (self.enlarged_pan.y - d.y / rect.height().max(1.0) / self.enlarged_zoom)
+                    .clamp(-max_pan, max_pan);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+        }
 
         // Fluid drag-and-drop initiation & drop-target detection
         if !is_enlarged && !self.zone_edit_mode {
@@ -1278,12 +1386,61 @@ impl OverlookApp {
 
         if status == CameraStatus::Online {
             if let Some((_, tex)) = self.textures.get(&cam.id) {
-                painter.image(
-                    tex.id(),
-                    video_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
+                let zoom = if is_enlarged { self.enlarged_zoom.clamp(1.0, 8.0) } else { 1.0 };
+                let uv = if zoom > 1.01 {
+                    let half = 0.5 / zoom;
+                    let max_pan = 0.5 - half;
+                    let cx = (0.5 + self.enlarged_pan.x).clamp(half, 1.0 - half);
+                    let cy = (0.5 + self.enlarged_pan.y).clamp(half, 1.0 - half);
+                    let _ = max_pan;
+                    Rect::from_min_max(Pos2::new(cx - half, cy - half), Pos2::new(cx + half, cy + half))
+                } else {
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+                };
+                painter.image(tex.id(), video_rect, uv, Color32::WHITE);
+
+                // Minimalist PiP Minimap Navigator when digitally zoomed > 1.0x
+                if is_enlarged && zoom > 1.01 {
+                    let map_w = 136.0_f32.min(video_rect.width() * 0.24);
+                    let map_h = (map_w / src_aspect).max(48.0);
+                    let map_rect = Rect::from_min_size(
+                        Pos2::new(video_rect.right() - map_w - 12.0, video_rect.bottom() - map_h - 12.0),
+                        Vec2::new(map_w, map_h),
+                    );
+                    painter.rect_filled(
+                        map_rect.expand(2.0),
+                        4.0,
+                        Color32::from_rgba_unmultiplied(12, 12, 14, 210),
+                    );
+                    painter.image(
+                        tex.id(),
+                        map_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::from_rgba_unmultiplied(220, 220, 226, 220),
+                    );
+                    let vp_rect = Rect::from_min_max(
+                        Pos2::new(
+                            map_rect.left() + uv.left() * map_rect.width(),
+                            map_rect.top() + uv.top() * map_rect.height(),
+                        ),
+                        Pos2::new(
+                            map_rect.left() + uv.right() * map_rect.width(),
+                            map_rect.top() + uv.bottom() * map_rect.height(),
+                        ),
+                    );
+                    painter.rect_stroke(
+                        vp_rect,
+                        1.0,
+                        Stroke::new(1.5_f32, ACCENT_BRIGHT),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.rect_stroke(
+                        map_rect,
+                        3.0,
+                        Stroke::new(1.0_f32, BORDER_INPUT),
+                        egui::StrokeKind::Outside,
+                    );
+                }
             } else {
                 painter.text(
                     rect.center(),
@@ -1386,11 +1543,16 @@ impl OverlookApp {
                 painter.circle_filled(sp, 4.0, WARN_AMBER);
             }
         } else if response.double_clicked() {
-            action = Some(if is_enlarged {
-                CameraAction::ExitEnlarge
+            if is_enlarged && self.enlarged_zoom > 1.01 {
+                self.enlarged_zoom = 1.0;
+                self.enlarged_pan = Vec2::ZERO;
             } else {
-                CameraAction::Enlarge(cam.id.clone())
-            });
+                action = Some(if is_enlarged {
+                    CameraAction::ExitEnlarge
+                } else {
+                    CameraAction::Enlarge(cam.id.clone())
+                });
+            }
         } else if response.clicked() {
             self.selected_cam_id = Some(cam.id.clone());
         }
@@ -1423,6 +1585,11 @@ impl OverlookApp {
 
             if ui.button("Take Snapshot").clicked() {
                 action = Some(CameraAction::Snapshot(cam.id.clone()));
+                ui.close_menu();
+            }
+
+            if ui.button("Bookmark Moment & Lock Clip").clicked() {
+                action = Some(CameraAction::Bookmark(cam.id.clone()));
                 ui.close_menu();
             }
 
@@ -2396,7 +2563,7 @@ impl OverlookApp {
                         .selected_text(&self.filter_label)
                         .width(88.0)
                         .show_ui(ui, |ui| {
-                            for l in ["all", "person", "vehicle", "animal", "motion"] {
+                            for l in ["all", "bookmark", "person", "vehicle", "animal", "motion"] {
                                 if ui
                                     .selectable_value(&mut self.filter_label, l.into(), l)
                                     .clicked()
@@ -2906,6 +3073,43 @@ impl OverlookApp {
                         "KB",
                     );
                 });
+
+                ui.add_space(10.0);
+                // Live Hot Storage usage meter
+                let total_bytes: i64 = self.segments.iter().map(|s| s.size_bytes.max(0)).sum();
+                let locked_count = self.segments.iter().filter(|s| s.locked).count();
+                let used_gb = total_bytes as f64 / 1_073_741_824.0;
+                let max_gb = self.config.storage.max_hot_gb.max(1) as f64;
+                let frac = (used_gb / max_gb).clamp(0.0, 1.0) as f32;
+                let bar_col = if frac > 0.90 {
+                    ERR_ROSE
+                } else if frac > 0.75 {
+                    WARN_AMBER
+                } else {
+                    ACCENT_BRIGHT
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Hot Storage: {:.2} GB / {} GB  ({} clips, {} locked)",
+                            used_gb,
+                            self.config.storage.max_hot_gb,
+                            self.segments.len(),
+                            locked_count
+                        ))
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                });
+                let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+                ui.painter().rect_filled(bar_rect, 3.0, BG_INPUT);
+                if frac > 0.002 {
+                    let fill_rect = Rect::from_min_size(
+                        bar_rect.min,
+                        Vec2::new((bar_rect.width() * frac).max(4.0), bar_rect.height()),
+                    );
+                    ui.painter().rect_filled(fill_rect, 3.0, bar_col);
+                }
 
                 ui.add_space(10.0);
                 if btn_action(ui, "Run Cleanup Now", None).clicked() {
@@ -3502,6 +3706,168 @@ impl OverlookApp {
         }
         if changed {
             self.persist_config();
+        }
+    }
+
+    /// Context-aware VMS power-user keyboard shortcuts (inactive while typing in any input).
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() || self.pending_protected.is_some() {
+            return;
+        }
+
+        let (esc, k1, k2, k3, k0, kr, ks, kb, ka, kl, kf, left, right, help) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::Num1),
+                i.key_pressed(egui::Key::Num2),
+                i.key_pressed(egui::Key::Num3),
+                i.key_pressed(egui::Key::Num0),
+                i.key_pressed(egui::Key::R),
+                i.key_pressed(egui::Key::S),
+                i.key_pressed(egui::Key::B),
+                i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::L),
+                i.key_pressed(egui::Key::F),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::Questionmark)
+                    || (i.key_pressed(egui::Key::Slash) && i.modifiers.shift),
+            )
+        });
+
+        if help {
+            self.show_shortcuts_modal = !self.show_shortcuts_modal;
+            return;
+        }
+        if esc {
+            if self.show_shortcuts_modal {
+                self.show_shortcuts_modal = false;
+            } else if self.show_layout_popover {
+                self.show_layout_popover = false;
+            } else if self.editing_cam.is_some() {
+                self.editing_cam = None;
+                self.zone_edit_mode = false;
+            } else if self.show_discovery_panel {
+                self.show_discovery_panel = false;
+            } else if self.enlarged_zoom > 1.01 {
+                self.enlarged_zoom = 1.0;
+                self.enlarged_pan = Vec2::ZERO;
+            } else if self.enlarged_cam.is_some() {
+                self.handle_camera_action(CameraAction::ExitEnlarge);
+            }
+            return;
+        }
+        if k1 {
+            self.active_tab = MainTab::Live;
+            self.refresh_db_views();
+        } else if k2 {
+            self.active_tab = MainTab::Events;
+            self.refresh_db_views();
+        } else if k3 {
+            self.active_tab = MainTab::Settings;
+        } else if k0 && self.enlarged_cam.is_some() {
+            self.enlarged_zoom = 1.0;
+            self.enlarged_pan = Vec2::ZERO;
+        } else if ka {
+            let now_armed = self.engine.toggle_armed();
+            self.set_banner(
+                if now_armed { "System Armed" } else { "System Disarmed" },
+                if now_armed { STATUS_OK } else { WARN_AMBER },
+            );
+        } else if kl && self.active_tab == MainTab::Live {
+            self.show_layout_popover = !self.show_layout_popover;
+        } else if kf {
+            let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+        } else if kr {
+            if let Some(id) = self.enlarged_cam.clone().or_else(|| self.selected_cam_id.clone()) {
+                self.handle_camera_action(CameraAction::ToggleManualRec(id));
+            }
+        } else if ks {
+            if let Some(id) = self.enlarged_cam.clone().or_else(|| self.selected_cam_id.clone()) {
+                self.handle_camera_action(CameraAction::Snapshot(id));
+            }
+        } else if kb {
+            if let Some(id) = self.enlarged_cam.clone().or_else(|| self.selected_cam_id.clone()) {
+                self.handle_camera_action(CameraAction::Bookmark(id));
+            }
+        } else if left {
+            if let Some(prev) = self
+                .events
+                .iter()
+                .filter(|e| e.timestamp < self.playhead - chrono::Duration::seconds(1))
+                .max_by_key(|e| e.timestamp)
+            {
+                self.playhead = prev.timestamp;
+            }
+        } else if right {
+            if let Some(next) = self
+                .events
+                .iter()
+                .filter(|e| e.timestamp > self.playhead + chrono::Duration::seconds(1))
+                .min_by_key(|e| e.timestamp)
+            {
+                self.playhead = next.timestamp;
+            }
+        }
+    }
+
+    fn draw_shortcuts_modal(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        egui::Window::new("Keyboard Shortcuts")
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                Frame::new()
+                    .fill(BG_PANEL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_INPUT))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Keyboard Shortcuts")
+                            .size(14.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if draw_close_icon_button(ui) {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                egui::Grid::new("shortcuts_grid")
+                    .num_columns(2)
+                    .spacing([18.0, 6.0])
+                    .show(ui, |ui| {
+                        for (key, desc) in [
+                            ("1 / 2 / 3", "Switch Live / Events / Settings"),
+                            ("R", "Toggle manual recording on active camera"),
+                            ("S", "Take snapshot on active camera"),
+                            ("B", "Bookmark moment & lock active clip"),
+                            ("A", "Toggle Armed / Disarmed"),
+                            ("L", "Toggle Layout configurator"),
+                            ("F", "Toggle maximized window"),
+                            ("Scroll / Drag", "Digital zoom & pan (enlarged view)"),
+                            ("0", "Reset digital zoom to 1.0x"),
+                            ("Left / Right", "Jump to previous / next timeline event"),
+                            ("Esc", "Reset zoom / exit enlarged / close drawer"),
+                            ("?", "Toggle this shortcut reference"),
+                        ] {
+                            ui.label(RichText::new(key).monospace().size(11.5).color(ACCENT_BRIGHT));
+                            ui.label(RichText::new(desc).size(11.5).color(TEXT_SECONDARY));
+                            ui.end_row();
+                        }
+                    });
+            });
+        if close {
+            self.show_shortcuts_modal = false;
         }
     }
 }

@@ -30,6 +30,21 @@ impl TimelineZoom {
             Self::SevenDays => "7d",
         }
     }
+    pub fn zoom_in(self) -> Self {
+        match self {
+            Self::SevenDays => Self::OneDay,
+            Self::OneDay => Self::SixHours,
+            Self::SixHours | Self::OneHour => Self::OneHour,
+        }
+    }
+
+    pub fn zoom_out(self) -> Self {
+        match self {
+            Self::OneHour => Self::SixHours,
+            Self::SixHours => Self::OneDay,
+            Self::OneDay | Self::SevenDays => Self::SevenDays,
+        }
+    }
 }
 
 pub struct TimelineResult {
@@ -37,18 +52,28 @@ pub struct TimelineResult {
     pub selected_event: Option<DetectionEvent>,
 }
 
-/// Interactive Blue Iris-style scrubbing timeline with event highlighting,
-/// prev/next event jump, hover crosshair tooltip, and cross-camera scrubbing.
+/// Interactive scrubbing timeline with event highlighting, mouse-wheel zoom,
+/// prev/next event jump, hover crosshair tooltip, and per-camera focus filtering.
 pub fn draw_timeline(
     ui: &mut Ui,
     zoom: &mut TimelineZoom,
     playhead: &mut DateTime<Utc>,
     segments: &[RecordingSegment],
     events: &[DetectionEvent],
+    focus_camera: Option<(&str, &str)>,
 ) -> TimelineResult {
     let mut result = TimelineResult {
         clicked_segment: None,
         selected_event: None,
+    };
+
+    let filtered_segs: Vec<&RecordingSegment> = match focus_camera {
+        Some((cam_id, _)) => segments.iter().filter(|s| s.camera_id == cam_id).collect(),
+        None => segments.iter().collect(),
+    };
+    let filtered_events: Vec<&DetectionEvent> = match focus_camera {
+        Some((cam_id, _)) => events.iter().filter(|e| e.camera_id == cam_id).collect(),
+        None => events.iter().collect(),
     };
 
     let now = Utc::now();
@@ -58,8 +83,9 @@ pub fn draw_timeline(
 
     // Find closest event near the current playhead for highlight pill
     let snap_window = Duration::seconds((total_secs * 0.015).max(10.0) as i64);
-    let active_event = events
+    let active_event = filtered_events
         .iter()
+        .copied()
         .filter(|e| e.timestamp >= start && e.timestamp <= now)
         .min_by_key(|e| (e.timestamp - *playhead).num_seconds().abs())
         .filter(|e| (e.timestamp - *playhead).abs() <= snap_window);
@@ -73,6 +99,13 @@ pub fn draw_timeline(
                 .strong()
                 .color(Color32::from_rgb(113, 113, 122)),
         );
+        if let Some((_, cam_name)) = focus_camera {
+            ui.label(
+                RichText::new(format!("• {cam_name}"))
+                    .size(11.0)
+                    .color(Color32::from_rgb(125, 170, 220)),
+            );
+        }
 
         for z in [
             TimelineZoom::OneHour,
@@ -89,8 +122,9 @@ pub fn draw_timeline(
 
         // Prev / Next event scrubbing buttons
         if btn_action(ui, "< Prev Event", None).clicked() {
-            if let Some(prev) = events
+            if let Some(prev) = filtered_events
                 .iter()
+                .copied()
                 .filter(|e| e.timestamp < *playhead - Duration::seconds(1))
                 .max_by_key(|e| e.timestamp)
             {
@@ -99,8 +133,9 @@ pub fn draw_timeline(
             }
         }
         if btn_action(ui, "Next Event >", None).clicked() {
-            if let Some(next) = events
+            if let Some(next) = filtered_events
                 .iter()
+                .copied()
                 .filter(|e| e.timestamp > *playhead + Duration::seconds(1))
                 .min_by_key(|e| e.timestamp)
             {
@@ -195,7 +230,7 @@ pub fn draw_timeline(
     // Recorded segment bars
     let bar_top = rect.top() + 10.0;
     let bar_bottom = label_y - 6.0;
-    for seg in segments {
+    for seg in &filtered_segs {
         let seg_end = seg
             .end_time
             .unwrap_or_else(|| seg.start_time + Duration::milliseconds(seg.duration_ms.max(5000)));
@@ -211,13 +246,29 @@ pub fn draw_timeline(
             Color32::from_rgba_unmultiplied(16, 185, 129, 180)
         };
         painter.rect_filled(seg_rect, 2.0, color);
+        if seg.locked {
+            painter.line_segment(
+                [Pos2::new(x1, bar_top), Pos2::new(x2, bar_top)],
+                Stroke::new(2.0_f32, Color32::from_rgb(234, 179, 8)),
+            );
+        }
+    }
+
+    // Mouse-wheel semantic zoom directly over timeline track
+    let hover_pos = response.hover_pos();
+    if response.hovered() {
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y > 6.0 {
+            *zoom = zoom.zoom_in();
+        } else if scroll_y < -6.0 {
+            *zoom = zoom.zoom_out();
+        }
     }
 
     // Event highlights & pins (with glow halo for active/hovered event)
-    let hover_pos = response.hover_pos();
     let mut hovered_event: Option<&DetectionEvent> = None;
 
-    for ev in events {
+    for ev in &filtered_events {
         if ev.timestamp < start || ev.timestamp > now {
             continue;
         }
@@ -226,7 +277,7 @@ pub fn draw_timeline(
         let is_active = active_event.map(|a| a.id == ev.id).unwrap_or(false);
         let is_hovered = hover_pos.map(|p| (p.x - x).abs() <= 7.0).unwrap_or(false);
         if is_hovered {
-            hovered_event = Some(ev);
+            hovered_event = Some(*ev);
         }
 
         if is_active || is_hovered {
@@ -285,10 +336,10 @@ pub fn draw_timeline(
             }
 
             if response.clicked() {
-                for seg in segments {
+                for seg in &filtered_segs {
                     let seg_end = seg.end_time.unwrap_or(now);
                     if target >= seg.start_time && target <= seg_end {
-                        result.clicked_segment = Some(seg.clone());
+                        result.clicked_segment = Some((*seg).clone());
                         break;
                     }
                 }
@@ -309,6 +360,7 @@ pub fn draw_timeline(
 
 fn event_color(label: &str) -> Color32 {
     match label {
+        "bookmark" => Color32::from_rgb(250, 204, 21),
         "person" => Color32::from_rgb(244, 63, 94),
         "vehicle" => Color32::from_rgb(245, 158, 11),
         "animal" => Color32::from_rgb(168, 85, 247),
